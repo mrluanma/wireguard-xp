@@ -300,6 +300,7 @@ extern "C" void WinMainCRTStartup(void)
     wc.hCursor = LoadCursorW(0, (LPCWSTR)IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
     wc.lpszClassName = L"wg-gui";
+    wc.hIcon = LoadIconW(wc.hInstance, (LPCWSTR)1);
     if (!RegisterClassW(&wc)) ExitProcess(1);
     mainw = CreateWindowExW(0, L"wg-gui", L"WireGuard for XP",
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU

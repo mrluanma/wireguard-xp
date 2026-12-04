@@ -1,2 +1,3 @@
 *.exe
 wgtun/target/
+src/wg.res

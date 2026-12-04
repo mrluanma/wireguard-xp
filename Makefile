@@ -6,6 +6,7 @@ TARGET  := i686-pc-windows-gnu
 WGTUN_A := wgtun/target/$(TARGET)/release/libwgtun.a
 
 CXX     := i686-w64-mingw32-g++
+WINDRES := i686-w64-mingw32-windres
 CFLAGS  := -Os -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables \
            -fno-stack-protector -mno-stack-arg-probe -static -nostdlib -Wall -Wextra -Isrc \
            $(ARCHFLAGS)
@@ -16,11 +17,14 @@ all: wg.exe wg-gui.exe
 $(WGTUN_A): wgtun/src/lib.rs wgtun/Cargo.toml
 	cd wgtun && $(CARGO) build --target $(TARGET) --release
 
-wg.exe: src/wg.cpp src/wgbase.h src/wgtun.h $(WGTUN_A)
-	$(CXX) $(CFLAGS) -o $@ src/wg.cpp $(WGTUN_A) $(LDLIBS)
+src/wg.res: src/wg.rc src/wg.ico
+	$(WINDRES) -I src -O coff -o $@ src/wg.rc
 
-wg-gui.exe: src/wg-gui.cpp src/wgbase.h src/wgtun.h
-	$(CXX) $(CFLAGS) -mwindows -o $@ src/wg-gui.cpp $(LDLIBS)
+wg.exe: src/wg.cpp src/wgbase.h src/wgtun.h $(WGTUN_A) src/wg.res
+	$(CXX) $(CFLAGS) -o $@ src/wg.cpp $(WGTUN_A) src/wg.res $(LDLIBS)
+
+wg-gui.exe: src/wg-gui.cpp src/wgbase.h src/wgtun.h src/wg.res
+	$(CXX) $(CFLAGS) -mwindows -o $@ src/wg-gui.cpp src/wg.res $(LDLIBS)
 
 clean:
 	rm -f wg.exe wg-gui.exe
