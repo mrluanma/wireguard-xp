@@ -44,8 +44,10 @@ jobs:
 
       - name: Installer
         run: |
-          choco install nsis -y --no-progress
-          makensis installer.nsi
+          # w64devkit's makensis ships x86 stubs; choco's nsis is amd64-only
+          curl -LO https://github.com/skeeto/w64devkit/releases/download/v2.11.0/w64devkit-x86-2.11.0.7z.exe
+          7z x w64devkit-x86-2.11.0.7z.exe -y | Out-Null
+          .\w64devkit\bin\makensis.exe installer.nsi
           if (-not (Test-Path .\wireguard-xp-setup.exe)) { throw "setup exe missing" }
 
       - name: Package

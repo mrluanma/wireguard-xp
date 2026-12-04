@@ -1,4 +1,7 @@
 !include "MUI2.nsh"
+!include "StrFunc.nsh"
+${Using:StrFunc} StrRep
+${Using:StrFunc} UnStrRep
 
 Name "WireGuard XP"
 OutFile "wireguard-xp-setup.exe"
@@ -53,24 +56,29 @@ Section "Install"
     ExecWait '"$INSTDIR\wg.exe" install-tap "$INSTDIR\driver\oem5.inf"' $0
     DetailPrint "install-tap exit code: $0"
 
-    ; $DESKTOP/$SMPROGRAMS misbehave under some session contexts on XP;
-    ; read the real shell folder paths from the registry instead
-    ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" "Common Desktop"
-    ReadRegStr $1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" "Common Programs"
-    CreateDirectory "$1\WireGuard XP"
-    CreateShortCut  "$1\WireGuard XP\WireGuard XP.lnk" \
+    ; resolve the real common shell folders; $DESKTOP/$SMPROGRAMS can be
+    ; unusable on XP and even SHGetFolderPath returns forward slashes for
+    ; the Common* CSIDs — normalize before CreateShortCut, which rejects them
+    System::Call 'shell32::SHGetFolderPathW(i 0, i 0x19, i 0, i 0, w .r1)'
+    System::Call 'shell32::SHGetFolderPathW(i 0, i 0x17, i 0, i 0, w .r0)'
+    ${StrRep} $1 $1 "/" "\"
+    ${StrRep} $0 $0 "/" "\"
+    CreateDirectory "$0\WireGuard XP"
+    CreateShortCut  "$0\WireGuard XP\WireGuard XP.lnk" \
         "$INSTDIR\wg-gui.exe" "" "$INSTDIR\wg-gui.exe" 0
-    CreateShortCut  "$0\WireGuard XP.lnk" \
+    CreateShortCut  "$1\WireGuard XP.lnk" \
         "$INSTDIR\wg-gui.exe" "" "$INSTDIR\wg-gui.exe" 0
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd
 
 Section "Uninstall"
-    ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" "Common Desktop"
-    ReadRegStr $1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" "Common Programs"
-    Delete "$0\WireGuard XP.lnk"
-    RMDir /r "$1\WireGuard XP"
+    System::Call 'shell32::SHGetFolderPathW(i 0, i 0x19, i 0, i 0, w .r1)'
+    System::Call 'shell32::SHGetFolderPathW(i 0, i 0x17, i 0, i 0, w .r0)'
+    ${UnStrRep} $1 $1 "/" "\"
+    ${UnStrRep} $0 $0 "/" "\"
+    Delete "$1\WireGuard XP.lnk"
+    RMDir /r "$0\WireGuard XP"
     DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WireGuardXP"
     DeleteRegKey HKLM "Software\WireGuardXP"
     ; the TAP adapter is left installed; remove it from Device Manager if unwanted
