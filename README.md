@@ -27,8 +27,10 @@ shortcut on the desktop.
 
 Drop `*.conf` files next to `wg-gui.exe` (standard `wg`-format
 `[Interface]`/`[Peer]` files; CRLF, LF and UTF-8 BOM are all accepted),
-then pick a tunnel and press **Activate**. Double-click a conf name to
-open it in Notepad — Unix line endings are converted for you.
+then pick a tunnel and press **Activate**. **New** creates a config
+skeleton with a fresh keypair, **Edit** opens the selected config in a
+structured editor, and double-clicking a conf opens it in Notepad —
+Unix line endings are converted for you.
 
 CLI equivalent:
 
