@@ -21,7 +21,7 @@ src/wg.res: src/wg.rc src/wg.ico
 	$(WINDRES) -I src -O coff -o $@ src/wg.rc
 
 wg.exe: src/wg.cpp src/wgbase.h src/wgtun.h $(WGTUN_A) src/wg.res
-	$(CXX) $(CFLAGS) -o $@ src/wg.cpp $(WGTUN_A) src/wg.res $(LDLIBS)
+	$(CXX) $(CFLAGS) -o $@ src/wg.cpp $(WGTUN_A) src/wg.res $(LDLIBS) -lsetupapi -lnewdev
 
 wg-gui.exe: src/wg-gui.cpp src/wgbase.h src/wgtun.h src/wg.res
 	$(CXX) $(CFLAGS) -mwindows -o $@ src/wg-gui.cpp src/wg.res $(LDLIBS)

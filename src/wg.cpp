@@ -14,6 +14,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <setupapi.h>
+#include <newdev.h>
 
 // ---------------------------------------------------------------------------
 // host services for the Rust staticlib
@@ -1340,6 +1342,111 @@ static LONG WINAPI oncrash(EXCEPTION_POINTERS *ep)
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// devcon-style driver install: stage the inf, create a root-enumerated
+// devnode for the hardware id, then bind the driver to it
+static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid)
+{
+    Arena tmp(*a);
+    wchar_t *winf = towide(&tmp, inf_path);
+    wchar_t oemw[MAX_PATH];
+    DWORD need = 0;
+    wchar_t *part = 0;
+    if (SetupCopyOEMInfW(winf, 0, SPOST_PATH, 0, oemw, MAX_PATH, &need, &part))
+        print(out, "staged\n");
+    else {
+        print(err, "SetupCopyOEMInf failed, gle=");
+        print(err, (i64)GetLastError());
+        print(err, "\n");
+        flush(err);
+    }
+
+    // dedup: if a devnode with this hwid already exists, we're done
+    {
+        HDEVINFO all = SetupDiGetClassDevsW(0, 0, 0, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if (all != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA d;
+            memset(&d, 0, sizeof(d));
+            d.cbSize = sizeof(d);
+            for (DWORD i = 0; SetupDiEnumDeviceInfo(all, i, &d); i++) {
+                u8 hw[512];
+                memset(hw, 0, sizeof(hw));
+                if (!SetupDiGetDeviceRegistryPropertyA(all, &d, SPDRP_HARDWAREID,
+                                                     0, hw, sizeof(hw), 0))
+                    continue;
+                for (u8 *p = hw; *p; p += strlen((char *)p) + 1)
+                    if (hwid.len == strlen((char *)p) &&
+                        !memcmp(hwid.data, p, hwid.len)) {
+                        SetupDiDestroyDeviceInfoList(all);
+                        print(out, "already installed\n");
+                        flush(out);
+                        return 0;
+                    }
+            }
+            SetupDiDestroyDeviceInfoList(all);
+        }
+    }
+
+    static const GUID CLS_NET =
+        {0x4d36e972, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    HDEVINFO hdi = SetupDiCreateDeviceInfoList(&CLS_NET, 0);
+    if (hdi == INVALID_HANDLE_VALUE) {
+        print(err, "SetupDiCreateDeviceInfoList failed\n");
+        flush(err);
+        return 1;
+    }
+    wchar_t whwid[64];
+    {
+        size n = hwid.len < 63 ? hwid.len : 63;
+        for (size i = 0; i < n; i++) whwid[i] = hwid.data[i];
+        whwid[n] = 0;
+    }
+    SP_DEVINFO_DATA did;
+    memset(&did, 0, sizeof(did));
+    did.cbSize = sizeof(did);
+    if (!SetupDiCreateDeviceInfoW(hdi, whwid, &CLS_NET,
+                                  L"WireGuard XP TAP Adapter", 0,
+                                  DICD_GENERATE_ID, &did)) {
+        print(err, "SetupDiCreateDeviceInfo failed, gle=");
+        print(err, (i64)GetLastError());
+        print(err, "\n");
+        flush(err);
+        SetupDiDestroyDeviceInfoList(hdi);
+        return 1;
+    }
+    u8 hwids[128];
+    memset(hwids, 0, sizeof(hwids));
+    memcpy(hwids, hwid.data, hwid.len < 120 ? hwid.len : 120);
+    if (!SetupDiSetDeviceRegistryPropertyW(hdi, &did, SPDRP_HARDWAREID,
+                                           hwids, sizeof(hwids))) {
+        print(err, "set hwid failed\n");
+        flush(err);
+        SetupDiDestroyDeviceInfoList(hdi);
+        return 1;
+    }
+    if (!SetupDiRegisterDeviceInfo(hdi, &did, SPRDI_FIND_DUPS, 0, 0, 0)) {
+        print(err, "register failed, gle=");
+        print(err, (i64)GetLastError());
+        print(err, "\n");
+        flush(err);
+        SetupDiDestroyDeviceInfoList(hdi);
+        return 1;
+    }
+    BOOL reboot = FALSE;
+    if (!UpdateDriverForPlugAndPlayDevicesW(0, whwid, winf,
+                                          INSTALLFLAG_FORCE, &reboot)) {
+        print(err, "UpdateDriverForPlugAndPlayDevices failed, gle=");
+        print(err, (i64)GetLastError());
+        print(err, "\n");
+        flush(err);
+        SetupDiDestroyDeviceInfoList(hdi);
+        return 1;
+    }
+    SetupDiDestroyDeviceInfoList(hdi);
+    print(out, "installed\n");
+    flush(out);
+    return 0;
+}
+
 extern "C" void mainCRTStartup(void)
 {
     SetUnhandledExceptionFilter(oncrash);
@@ -1351,7 +1458,7 @@ extern "C" void mainCRTStartup(void)
 
     Slice<s8> args = getargs(perm);
     if (args.len < 2) {
-        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>\n");
+        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>|install-tap <inf> [hwid]\n");
         flush(err);
         ExitProcess(1);
     }
@@ -1367,6 +1474,9 @@ extern "C" void mainCRTStartup(void)
         ExitProcess(cmd_show(perm, args[2]));
     } else if (cmd == "down" && args.len > 2) {
         ExitProcess(cmd_down(perm, args[2]));
+    } else if (cmd == "install-tap" && args.len > 2) {
+        s8 hwid = args.len > 3 ? args[3] : s8{(u8 *)"tap0901", 7};
+        ExitProcess(cmd_install_tap(perm, args[2], hwid));
     }
     print(err, "wg: unknown command\n");
     flush(err);
