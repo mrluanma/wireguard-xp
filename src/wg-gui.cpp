@@ -339,7 +339,7 @@ extern "C" void WinMainCRTStartup(void)
     wc.lpszClassName = L"wg-gui";
     wc.hIcon = LoadIconW(wc.hInstance, (LPCWSTR)1);
     if (!RegisterClassW(&wc)) ExitProcess(1);
-    mainw = CreateWindowExW(0, L"wg-gui", L"WireGuard for XP",
+    mainw = CreateWindowExW(0, L"wg-gui", L"WireGuard XP",
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
                             | WS_MINIMIZEBOX,
                             CW_USEDEFAULT, CW_USEDEFAULT, 580, 390,
