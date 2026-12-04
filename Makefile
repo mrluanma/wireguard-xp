@@ -26,8 +26,11 @@ wg.exe: src/wg.cpp src/wgbase.h src/wgtun.h $(WGTUN_A) src/wg.res
 wg-gui.exe: src/wg-gui.cpp src/wgbase.h src/wgtun.h src/wg.res
 	$(CXX) $(CFLAGS) -mwindows -o $@ src/wg-gui.cpp src/wg.res $(LDLIBS)
 
+wireguard-xp-setup.exe: wg.exe wg-gui.exe installer.nsi
+	makensis installer.nsi
+
 clean:
-	rm -f wg.exe wg-gui.exe
+	rm -f wg.exe wg-gui.exe src/wg.res wireguard-xp-setup.exe
 	cd wgtun && $(CARGO) clean --target $(TARGET)
 
-.PHONY: all clean
+.PHONY: all clean wireguard-xp-setup.exe
