@@ -393,7 +393,8 @@ static struct {
 static void udpq_push(const sockaddr_in *to, const u8 *d, u32 n)
 {
     u32 t = uq.tail;
-    while (t - uq.head >= UQ) WaitForSingleObject(uq.room, INFINITE);
+    // drop on full: callers hold G.lock, so waiting for drain can deadlock
+    if (t - uq.head >= UQ) { prof_count[13]++; return; }
     uq.dst[t % UQ] = *to;
     memcpy(uq.data[t % UQ], d, n);
     uq.len[t % UQ] = n;
@@ -470,7 +471,8 @@ static struct {
 static void tapq_push(const u8 *d, u32 n)
 {
     u32 t = tq.tail;
-    while (t - tq.head >= TQ) WaitForSingleObject(tq.room, INFINITE);
+    // drop on full: callers hold G.lock, so waiting for drain can deadlock
+    if (t - tq.head >= TQ) { prof_count[12]++; return; }
     memcpy(tq.data[t % TQ], d, n);
     tq.len[t % TQ] = n;
     tq.tail = t + 1;
@@ -685,7 +687,7 @@ static void uapi_dump(bufout *b)
     print(b, "tsc_per_ms=");
     print(b, (i64)G.tsc_per_ms);
     print(b, "\n");
-    for (i32 i = 0; i < 12; i++) {
+    for (i32 i = 0; i < 14; i++) {
         print(b, "prof_");
         print(b, (i64)i);
         print(b, "=");
