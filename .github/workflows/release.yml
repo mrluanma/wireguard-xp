@@ -42,12 +42,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wg selftest failed" }
           if (-not (Test-Path .\wg-gui.exe)) { throw "wg-gui.exe missing" }
 
+      - name: Installer
+        run: |
+          choco install nsis -y --no-progress
+          makensis installer.nsi
+          if (-not (Test-Path .\wireguard-xp-setup.exe)) { throw "setup exe missing" }
+
       - name: Package
         run: |
           Copy-Item wg.exe wg-windows-x86.exe
           Copy-Item wg-gui.exe wg-gui-windows-x86.exe
           Get-FileHash wg-windows-x86.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii wg-windows-x86.exe.sha256
           Get-FileHash wg-gui-windows-x86.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii wg-gui-windows-x86.exe.sha256
+          Get-FileHash wireguard-xp-setup.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii wireguard-xp-setup.exe.sha256
 
       - uses: actions/upload-artifact@v4
         with:
@@ -57,6 +64,8 @@ jobs:
             wg-windows-x86.exe.sha256
             wg-gui-windows-x86.exe
             wg-gui-windows-x86.exe.sha256
+            wireguard-xp-setup.exe
+            wireguard-xp-setup.exe.sha256
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
