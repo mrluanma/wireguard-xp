@@ -143,6 +143,9 @@ static Conf *parse_conf(Arena *a, s8 path)
     wchar_t *wpath = towide(&tmp, path);
     s8 text = slurp(a, wpath);
     if (!text.data) die("cannot read config\n");
+    if (text.len >= 3 && !memcmp(text.data, "\xef\xbb\xbf", 3)) {
+        text.data += 3; text.len -= 3;    // Notepad's UTF-8 BOM
+    }
     Conf *c = alloc<Conf>(a);
     PeerCfg *peer = 0;
 
