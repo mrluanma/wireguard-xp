@@ -7,7 +7,8 @@ WGTUN_A := wgtun/target/$(TARGET)/release/libwgtun.a
 
 CXX     := i686-w64-mingw32-g++
 CFLAGS  := -Os -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables \
-           -fno-stack-protector -mno-stack-arg-probe -static -nostdlib -Wall -Wextra -Isrc
+           -fno-stack-protector -mno-stack-arg-probe -static -nostdlib -Wall -Wextra -Isrc \
+           $(ARCHFLAGS)
 LDLIBS  := -lgcc -lkernel32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -liphlpapi -lshell32 -lcomctl32
 
 all: wg.exe wg-gui.exe

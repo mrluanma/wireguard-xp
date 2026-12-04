@@ -1,0 +1,76 @@
+name: windows-release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  W64DEVKIT_VERSION: "2.11.0"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download w64devkit
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v${env:W64DEVKIT_VERSION}/w64devkit-x64-${env:W64DEVKIT_VERSION}.7z.exe" -OutFile "$env:RUNNER_TEMP\w64devkit.7z.exe"
+
+      - name: Extract w64devkit and add to PATH
+        run: |
+          & "C:\Program Files\7-Zip\7z.exe" x "$env:RUNNER_TEMP\w64devkit.7z.exe" -o"$env:RUNNER_TEMP\w64devkit" -y | Out-Null
+          $bindir = (Get-ChildItem "$env:RUNNER_TEMP\w64devkit" -Directory -Recurse -Filter bin | Select-Object -First 1).FullName
+          echo $bindir >> $env:GITHUB_PATH
+
+      - name: Install Rust target
+        run: rustup target add i686-pc-windows-gnu
+
+      - name: Build
+        run: |
+          g++ --version | Select-Object -First 1
+          make CXX=g++ ARCHFLAGS=-m32
+
+      - name: Smoke test
+        run: |
+          .\wg.exe selftest
+          if ($LASTEXITCODE -ne 0) { throw "wg selftest failed" }
+          if (-not (Test-Path .\wg-gui.exe)) { throw "wg-gui.exe missing" }
+
+      - name: Package
+        run: |
+          Copy-Item wg.exe wg-windows-x86.exe
+          Copy-Item wg-gui.exe wg-gui-windows-x86.exe
+          Get-FileHash wg-windows-x86.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii wg-windows-x86.exe.sha256
+          Get-FileHash wg-gui-windows-x86.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii wg-gui-windows-x86.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wireguard-xp-windows-x86
+          path: |
+            wg-windows-x86.exe
+            wg-windows-x86.exe.sha256
+            wg-gui-windows-x86.exe
+            wg-gui-windows-x86.exe.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wireguard-xp-windows-*
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" *.exe *.sha256 --repo ${{ github.repository }} --title "$GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" *.exe *.sha256 --repo ${{ github.repository }} --clobber
