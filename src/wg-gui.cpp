@@ -10,11 +10,19 @@
 #define ID_UP      102
 #define ID_DOWN    103
 #define ID_REFRESH 104
+#define ID_NEW     105
+#define ID_EDIT    106
+#define ID_EDSAVE  108
+#define ID_EDCAN   109
+#define ID_EDGEN   110
+#define ID_EDEXTRA 111
+#define ID_EDF0    120   // ..128: one per conf field
 #define ID_TIMER   1
 
 static Arena  *perm, *scratch;
 static HWND    listw, statusw, mainw;
 static s8      confdir;              // directory holding the exe / conf files
+static s8      ed_text;              // pending editor text (consumed on WM_CREATE)
 
 // --- pipe UAPI (same protocol as wg.exe) ------------------------------------
 
@@ -58,6 +66,37 @@ static b32 tunnel_running(s8 name)
 }
 
 static s8   selected_name(void);
+
+// run a command, capture its stdout (child inherits a pipe as stdout)
+static s8 run_capture(Arena *a, wchar_t *cmdline)
+{
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), 0, TRUE};
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return s8{};
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(0, cmdline, 0, 0, TRUE, CREATE_NO_WINDOW,
+                        0, 0, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        return s8{};
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(wr);
+    u8   *buf = alloc<u8>(a, 1 << 12);
+    DWORD got = 0;
+    ReadFile(rd, buf, 1 << 12, &got, 0);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, 10000);
+    CloseHandle(pi.hProcess);
+    return s8{buf, (size)got};
+}
 static void show_status(s8 name);
 static s8   slurp(Arena *a, const wchar_t *path);
 
@@ -158,6 +197,272 @@ static void open_conf(s8 name)
         }
     }
     ShellExecuteW(0, L"open", L"notepad.exe", wpath, 0, SW_SHOW);
+    scratch->beg = save;
+}
+
+// --- in-app conf editor ----------------------------------------------------
+
+#define NEDF 9
+
+static HWND    edf[NEDF];            // one EDIT control per conf key
+static HWND    edextra;              // unrecognized lines, kept verbatim
+static wchar_t ed_wpath[MAX_PATH];
+
+static const char *ED_KEY[NEDF] = {
+    "PrivateKey", "Address", "ListenPort", "DNS",
+    "PublicKey", "PresharedKey", "Endpoint", "AllowedIPs",
+    "PersistentKeepalive",
+};
+// ED_Y[i]: row y for field i; sections: 0-3 [Interface], 4-8 [Peer]
+static const i32 ED_Y[NEDF] = {30, 60, 90, 120, 176, 206, 236, 266, 296};
+
+static s8 nextline(s8 *t)
+{
+    if (!t->len) return s8{};
+    for (size i = 0; i < t->len; i++)
+        if (t->data[i] == '\n') {
+            s8 l = s8{t->data, i};
+            t->data += i + 1; t->len -= i + 1;
+            return l;
+        }
+    s8 l = *t;
+    t->len = 0;
+    return l;
+}
+
+static s8 ed_get(HWND e)
+{
+    i32 n = GetWindowTextLengthW(e) + 1;
+    wchar_t *wb = alloc<wchar_t>(scratch, (size)n);
+    GetWindowTextW(e, wb, n);
+    return trim(fromwide(scratch, wb, (size)lstrlenW(wb)));
+}
+
+static void ed_set(HWND e, s8 v)
+{
+    SetWindowTextW(e, towide(scratch, v));
+}
+
+// field index for (section, key): 1=[Interface] -> 0..3, 2=[Peer] -> 4..8
+static i32 ed_index(i32 sect, s8 key)
+{
+    if (sect == 1) {
+        if (key == "PrivateKey") return 0;
+        if (key == "Address") return 1;
+        if (key == "ListenPort") return 2;
+        if (key == "DNS") return 3;
+    } else if (sect == 2) {
+        if (key == "PublicKey") return 4;
+        if (key == "PresharedKey") return 5;
+        if (key == "Endpoint") return 6;
+        if (key == "AllowedIPs") return 7;
+        if (key == "PersistentKeepalive") return 8;
+    }
+    return -1;
+}
+
+static void ed_load(s8 text)
+{
+    bufout extra = {alloc<u8>(scratch, text.len * 2 + 64), 0,
+                    text.len * 2 + 64, 0};
+    i32 sect = 0;
+    s8 t = text;
+    for (s8 l; (l = nextline(&t)).data;) {
+        s8 s = trim(l);
+        if (!s.len) continue;
+        if (s.data[0] == '[') {
+            if (s == "[Interface]") sect = 1;
+            else if (s == "[Peer]") sect = 2;
+            else { print(&extra, s); print(&extra, "\r\n"); }
+            continue;
+        }
+        size eq = s.len;
+        for (size i = 0; i < s.len; i++)
+            if (s.data[i] == '=') { eq = i; break; }
+        i32 idx = -1;
+        s8 val = {};
+        if (eq < s.len) {
+            s8 key = trim(s8{s.data, eq});
+            val = trim(s8{s.data + eq + 1, s.len - eq - 1});
+            idx = ed_index(sect, key);
+        }
+        if (idx >= 0) ed_set(edf[idx], val);
+        else { print(&extra, s); print(&extra, "\r\n"); }
+    }
+    ed_set(edextra, s8{extra.buf, extra.len});
+}
+
+static LRESULT CALLBACK edproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_CREATE: {
+        HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        CreateWindowExW(0, L"STATIC", L"Interface",
+                        WS_CHILD | WS_VISIBLE,
+                        8, 8, 200, 16, w, 0, 0, 0);
+        CreateWindowExW(0, L"STATIC", L"Peer",
+                        WS_CHILD | WS_VISIBLE,
+                        8, 154, 200, 16, w, 0, 0, 0);
+        CreateWindowExW(0, L"STATIC", L"Extra (kept verbatim)",
+                        WS_CHILD | WS_VISIBLE,
+                        8, 326, 300, 16, w, 0, 0, 0);
+        for (i32 i = 0; i < NEDF; i++) {
+            wchar_t lbl[32];
+            MultiByteToWideChar(CP_UTF8, 0, ED_KEY[i], -1, lbl, 32);
+            CreateWindowExW(0, L"STATIC", lbl, WS_CHILD | WS_VISIBLE,
+                            8, ED_Y[i] + 3, 110, 16, w, 0, 0, 0);
+            edf[i] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", 0,
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                122, ED_Y[i], i ? 354 : 288, 22, w,
+                (HMENU)(uptr)(ID_EDF0 + i), 0, 0);
+        }
+        CreateWindowExW(0, L"BUTTON", L"Gen",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        414, ED_Y[0], 62, 22, w, (HMENU)ID_EDGEN, 0, 0);
+        edextra = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", 0,
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN
+            | WS_VSCROLL | ES_AUTOVSCROLL,
+            8, 344, 468, 44, w, (HMENU)ID_EDEXTRA, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Save",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        8, 396, 100, 26, w, (HMENU)ID_EDSAVE, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Cancel",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        116, 396, 100, 26, w, (HMENU)ID_EDCAN, 0, 0);
+        for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)f, 1);
+        ed_load(ed_text);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_EDGEN: {
+            s8 cmd = concat(scratch, s8{"\""}, confdir);
+            cmd = concat(scratch, cmd, s8{"\\wg.exe\" genkey"});
+            s8 key = trim(run_capture(scratch, towide(scratch, cmd)));
+            if (key.len) ed_set(edf[0], key);
+            return 0;
+        }
+        case ID_EDSAVE: {
+            bufout b = {alloc<u8>(scratch, 1 << 16), 0, 1 << 16, 0};
+            print(&b, "[Interface]\r\n");
+            for (i32 i = 0; i < 4; i++) {
+                s8 v = ed_get(edf[i]);
+                if (v.len) { print(&b, ED_KEY[i]); print(&b, " = ");
+                             print(&b, v); print(&b, "\r\n"); }
+            }
+            print(&b, "\r\n[Peer]\r\n");
+            for (i32 i = 4; i < NEDF; i++) {
+                s8 v = ed_get(edf[i]);
+                if (v.len) { print(&b, ED_KEY[i]); print(&b, " = ");
+                             print(&b, v); print(&b, "\r\n"); }
+            }
+            s8 x = ed_get(edextra);
+            if (x.len) { print(&b, "\r\n"); print(&b, x); print(&b, "\r\n"); }
+            HANDLE f = CreateFileW(ed_wpath, GENERIC_WRITE, 0, 0,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD wr;
+                WriteFile(f, b.buf, (DWORD)b.len, &wr, 0);
+                CloseHandle(f);
+            }
+            DestroyWindow(w);
+            return 0;
+        }
+        case ID_EDCAN: DestroyWindow(w); return 0;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        EnableWindow(mainw, TRUE);
+        SetForegroundWindow(mainw);
+        scan_confs();
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
+static void edit_conf(s8 name)
+{
+    if (!name.len) return;
+    u8 *save = scratch->beg;
+    s8 path = concat(scratch, confdir, s8{"\\"});
+    path = concat(scratch, path, name);
+    path = concat(scratch, path, s8{".conf"});
+    lstrcpynW(ed_wpath, towide(scratch, path), MAX_PATH);
+    ed_text = copy(scratch, slurp(scratch, ed_wpath));
+
+    s8 title = concat(scratch, name, s8{".conf - WireGuard XP"});
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = edproc;
+    wc.hInstance = (HINSTANCE)GetWindowLongW(mainw, GWL_HINSTANCE);
+    wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wc.lpszClassName = L"wg-confed";
+    wc.hIcon = LoadIconW(wc.hInstance, (LPCWSTR)1);
+    wc.hCursor = LoadCursorW(0, (LPCWSTR)IDC_ARROW);
+    RegisterClassW(&wc);
+    EnableWindow(mainw, FALSE);
+    CreateWindowExW(0, L"wg-confed", towide(scratch, title),
+                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    CW_USEDEFAULT, CW_USEDEFAULT, 500, 460,
+                    mainw, 0, wc.hInstance, 0);
+    scratch->beg = save;
+}
+
+// create newN.conf with a fresh private key + skeleton, then edit it
+static void new_conf(void)
+{
+    u8 *save = scratch->beg;
+    // first free name: new.conf, new2.conf, ...
+    s8 name = s8{(u8 *)"new", 3};
+    for (i32 i = 2;; i++) {
+        s8 path = concat(scratch, confdir, s8{"\\"});
+        path = concat(scratch, path, name);
+        path = concat(scratch, path, s8{".conf"});
+        if (GetFileAttributesW(towide(scratch, path))
+            == INVALID_FILE_ATTRIBUTES) break;
+        u8 *nb = alloc<u8>(scratch, 16);
+        memcpy(nb, "new", 3);
+        size nl = 3;
+        for (i32 d = i; d;) {
+            i32 p = 1, t = d;
+            while (t >= 10) { t /= 10; p *= 10; }
+            nb[nl++] = (u8)('0' + d / p);
+            d %= p;
+        }
+        name = s8{nb, nl};
+    }
+    name = copy(scratch, name);
+
+    s8 cmd = concat(scratch, s8{"\""}, confdir);
+    cmd = concat(scratch, cmd, s8{"\\wg.exe\" genkey"});
+    s8 key = trim(run_capture(scratch, towide(scratch, cmd)));
+
+    s8 path = concat(scratch, confdir, s8{"\\"});
+    path = concat(scratch, path, name);
+    path = concat(scratch, path, s8{".conf"});
+    HANDLE f = CreateFileW(towide(scratch, path), GENERIC_WRITE, 0, 0,
+                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+    if (f == INVALID_HANDLE_VALUE) {
+        set_status(s8{"failed to create conf"});
+        scratch->beg = save;
+        return;
+    }
+    bufout b = {alloc<u8>(scratch, 1 << 12), 0, 1 << 12, 0};
+    print(&b, "[Interface]\r\nPrivateKey = ");
+    print(&b, key.len ? key : s8{(u8 *)"<private key>", 13});
+    print(&b, "\r\nAddress = 10.0.0.2/32\r\n\r\n[Peer]\r\nPublicKey = \r\n"
+              "AllowedIPs = 10.0.0.0/24\r\nEndpoint = host:51820\r\n");
+    DWORD w;
+    WriteFile(f, b.buf, (DWORD)b.len, &w, 0);
+    CloseHandle(f);
+
+    scan_confs();
+    SendMessageW(listw, LB_SELECTSTRING, (WPARAM)-1, (LPARAM)towide(scratch, name));
+    show_status(selected_name());
+    edit_conf(name);
     scratch->beg = save;
 }
 
@@ -269,7 +574,13 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         listw = CreateWindowExW(0, L"LISTBOX", 0,
                                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL
                                 | LBS_NOTIFY | LBS_HASSTRINGS,
-                                8, 8, 200, 320, w, (HMENU)ID_LIST, 0, 0);
+                                8, 8, 200, 296, w, (HMENU)ID_LIST, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"New",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        8, 310, 97, 26, w, (HMENU)ID_NEW, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Edit",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        111, 310, 97, 26, w, (HMENU)ID_EDIT, 0, 0);
         statusw = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", 0,
                                   WS_CHILD | WS_VISIBLE | ES_MULTILINE
                                   | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
@@ -299,6 +610,8 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         case ID_UP:      activate(selected_name());   return 0;
         case ID_DOWN:    deactivate(selected_name()); return 0;
         case ID_REFRESH: scan_confs();                return 0;
+        case ID_NEW:     new_conf();                  return 0;
+        case ID_EDIT:    edit_conf(selected_name());  return 0;
         }
         return 0;
     case WM_TIMER:
