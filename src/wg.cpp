@@ -881,6 +881,79 @@ static i32 cmd_down(Arena *a, s8 name)
     return 0;
 }
 
+static void bench_report(s8 what, u64 bytes, i64 t0)
+{
+    i64 ms = mono_ms() - t0;
+    if (!ms) ms = 1;
+    print(out, what);
+    print(out, (i64)bytes);
+    print(out, " bytes in ");
+    print(out, ms);
+    print(out, " ms = ");
+    print(out, (i64)(bytes * 8 / ms / 1000));
+    print(out, " Mbit/s (");
+    print(out, (i64)(bytes / 1024 / ms * 1000 / 1024));
+    print(out, " MB/s)\n");
+    flush(out);
+}
+
+static i32 cmd_bench(Arena *a, Slice<s8> args)
+{
+    WSADATA wd;
+    if (WSAStartup(MAKEWORD(2, 2), &wd)) die("WSAStartup failed\n");
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) die("socket failed\n");
+    u8 *buf = alloc<u8>(a, 1 << 16);
+
+    if (args[2] == "sink" && args.len > 3) {
+        i64 port = 0;
+        parse_int(args[3], &port);
+        sockaddr_in sa = {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((u16)port);
+        if (bind(s, (sockaddr *)&sa, sizeof(sa)) || listen(s, 1))
+            die("bind/listen failed\n");
+        SOCKET c = accept(s, 0, 0);
+        if (c == INVALID_SOCKET) die("accept failed\n");
+        u64 total = 0;
+        i64 t0 = mono_ms();
+        for (;;) {
+            i32 n = recv(c, (char *)buf, 1 << 16, 0);
+            if (n <= 0) break;
+            total += (u64)n;
+        }
+        closesocket(c);
+        bench_report(s8{"received "}, total, t0);
+    } else if (args[2] == "send" && args.len > 5) {
+        i64 port = 0, mb = 0;
+        parse_int(args[4], &port);
+        parse_int(args[5], &mb);
+        sockaddr_in sa = {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((u16)port);
+        u32 m;
+        sa.sin_addr.s_addr = htonl(parse_ipv4(args[3], &m));
+        if (connect(s, (sockaddr *)&sa, sizeof(sa))) die("connect failed\n");
+        u64 total = 0, goal = (u64)mb << 20;
+        i64 t0 = mono_ms();
+        while (total < goal) {
+            u32 chunk = (u32)((goal - total) < (u64)(1 << 16) ? goal - total : 1 << 16);
+            i32 n = send(s, (const char *)buf, (i32)chunk, 0);
+            if (n <= 0) die("send failed\n");
+            total += (u64)n;
+        }
+        shutdown(s, SD_SEND);
+        // drain until the peer closes so its byte count completes
+        while (recv(s, (char *)buf, 1 << 16, 0) > 0);
+        bench_report(s8{"sent     "}, total, t0);
+    } else {
+        die("usage: wg bench sink <port> | send <ip> <port> <mb>\n");
+    }
+    closesocket(s);
+    WSACleanup();
+    return 0;
+}
+
 static i32 cmd_selftest(Arena *)
 {
     u8 seed[32], priv[32], pub[32];
@@ -984,7 +1057,7 @@ extern "C" void mainCRTStartup(void)
 
     Slice<s8> args = getargs(perm);
     if (args.len < 2) {
-        print(err, "usage: wg genkey|pubkey|selftest|run <conf>|show <name>|down <name>\n");
+        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>\n");
         flush(err);
         ExitProcess(1);
     }
@@ -992,6 +1065,7 @@ extern "C" void mainCRTStartup(void)
     if (cmd == "genkey")        ExitProcess(cmd_genkey());
     else if (cmd == "pubkey")   ExitProcess(cmd_pubkey(perm));
     else if (cmd == "selftest") ExitProcess(cmd_selftest(perm));
+    else if (cmd == "bench" && args.len > 3) ExitProcess(cmd_bench(perm, args));
     else if (cmd == "run" && args.len > 2) {
         Conf *c = parse_conf(perm, args[2]);
         ExitProcess(cmd_run(c));
