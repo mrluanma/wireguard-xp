@@ -321,6 +321,7 @@ struct Tun {
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
     HANDLE     quit;              // event: set to stop
+    u64        tsc_per_ms;        // calibrated rdtsc rate
     CRITICAL_SECTION lock;
     s8         log[32];
     i32        log_head = 0, log_len = 0;
@@ -369,9 +370,62 @@ static Peer *peer_for_dst(u32 dst)    // longest-prefix match in allowed IPs
     return best;
 }
 
+// cycle counters per pipeline stage (rdtsc; dumped via uapi "get=1")
+static u64 prof_cycles[16], prof_count[16];
+static u64 rdtsc()
+{
+    u64 v;
+    __asm__ volatile ("rdtsc" : "=A"(v));
+    return v;
+}
+
+// UDP send queue: producers hold G.lock; udpw_thread drains to the NIC so a
+// blocking sendto never stalls the crypto path (SPSC ring, same as tapq)
+enum { UQ = 128 };
+static struct {
+    volatile u32 head, tail;
+    HANDLE have, room;
+    sockaddr_in dst[UQ];
+    u32  len[UQ];
+    u8   data[UQ][1600];
+} uq;
+
+static void udpq_push(const sockaddr_in *to, const u8 *d, u32 n)
+{
+    u32 t = uq.tail;
+    while (t - uq.head >= UQ) WaitForSingleObject(uq.room, INFINITE);
+    uq.dst[t % UQ] = *to;
+    memcpy(uq.data[t % UQ], d, n);
+    uq.len[t % UQ] = n;
+    uq.tail = t + 1;
+    if (t - uq.head == 0) SetEvent(uq.have);
+}
+
+static DWORD WINAPI udpw_thread(void *)
+{
+    for (;;) {
+        u32 h = uq.head;
+        if (h == uq.tail) {
+            if (WaitForSingleObject(uq.have, 500) != WAIT_OBJECT_0
+                && WaitForSingleObject(G.quit, 0) == WAIT_OBJECT_0)
+                return 0;
+            continue;
+        }
+        u32 i = h % UQ;
+        u64 t0 = rdtsc();
+        sendto(G.udp, (const char *)uq.data[i], uq.len[i], 0,
+               (sockaddr *)&uq.dst[i], sizeof(uq.dst[i]));
+        prof_cycles[10] += rdtsc() - t0;
+        prof_count[10]++;
+        if (uq.tail - h >= UQ) SetEvent(uq.room);   // queue was full
+        uq.head = h + 1;
+    }
+    return 0;
+}
+
 static void udp_send(Peer *p, const sockaddr_in *to, const u8 *data, i32 len)
 {
-    sendto(G.udp, (const char *)data, len, 0, (const sockaddr *)to, sizeof(*to));
+    if (len <= (i32)sizeof(uq.data[0])) udpq_push(to, data, (u32)len);
     p->tx += len;
 }
 
@@ -403,6 +457,52 @@ static void drain_events(Peer *p)
     }
 }
 
+// TAP write queue: udp_thread produces, tapw_thread consumes (SPSC ring,
+// signaled only on empty->nonempty / full->nonfull transitions)
+enum { TQ = 64 };
+static struct {
+    volatile u32 head, tail;
+    HANDLE have, room;
+    u32  len[TQ];
+    u8   data[TQ][2048];
+} tq;
+
+static void tapq_push(const u8 *d, u32 n)
+{
+    u32 t = tq.tail;
+    while (t - tq.head >= TQ) WaitForSingleObject(tq.room, INFINITE);
+    memcpy(tq.data[t % TQ], d, n);
+    tq.len[t % TQ] = n;
+    tq.tail = t + 1;
+    if (t - tq.head == 0) SetEvent(tq.have);
+}
+
+static DWORD WINAPI tapw_thread(void *)
+{
+    OVERLAPPED ov = {};
+    ov.hEvent = CreateEventW(0, TRUE, FALSE, 0);
+    for (;;) {
+        u32 h = tq.head;
+        if (h == tq.tail) {
+            if (WaitForSingleObject(tq.have, 500) != WAIT_OBJECT_0
+                && WaitForSingleObject(G.quit, 0) == WAIT_OBJECT_0)
+                return 0;
+            continue;
+        }
+        u32 i = h % TQ;
+        DWORD w = 0;
+        u64 t0 = rdtsc();
+        if (!WriteFile(G.tap, tq.data[i], tq.len[i], &w, &ov)
+            && GetLastError() == ERROR_IO_PENDING)
+            GetOverlappedResult(G.tap, &ov, &w, TRUE);
+        prof_cycles[11] += rdtsc() - t0;
+        prof_count[11]++;
+        if (tq.tail - h >= TQ) SetEvent(tq.room);   // queue was full
+        tq.head = h + 1;
+    }
+    return 0;
+}
+
 // UDP reader: datagram -> sanstun -> action
 static DWORD WINAPI udp_thread(void *)
 {
@@ -410,16 +510,23 @@ static DWORD WINAPI udp_thread(void *)
     sockaddr_in from;
     for (;;) {
         i32 flen = sizeof(from);
+        u64 t0 = rdtsc();
         i32 n = recvfrom(G.udp, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &flen);
+        prof_cycles[0] += rdtsc() - t0;
         if (n <= 0) continue;
+        prof_count[0]++;
+        t0 = rdtsc();
         EnterCriticalSection(&G.lock);
+        prof_cycles[1] += rdtsc() - t0;
+        t0 = rdtsc();
         i64 now = now_ms();
         WgtRecv r = {};
         i32 rc = wgt_udp_recv(G.iface, (u8 *)&from.sin_addr.s_addr,
                               ntohs(from.sin_port), buf, n, now, &r);
+        prof_cycles[2] += rdtsc() - t0;
+        t0 = rdtsc();
         if (!rc && r.kind == 5) {
-            sendto(G.udp, (const char *)r.data, r.data_len, 0,
-                   (sockaddr *)&from, sizeof(from));
+            udpq_push(&from, r.data, (u32)r.data_len);
         } else if (!rc && r.kind >= 1 && r.kind <= 4) {
             Peer *p = r.kind == 1 ? peer_by_pub(r.peer_key) : peer_by_tid(r.tunnel);
             if (!p) {
@@ -436,52 +543,78 @@ static DWORD WINAPI udp_thread(void *)
                     p->rx += n;
                     if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
                     else if (o.kind == 2) {
-                        // decrypted IP packet (zero-padded): write to tap
-                        DWORD w;
-                        OVERLAPPED ov = {};
-                        WriteFile(G.tap, o.data, o.data_len, &w, &ov);
+                        // decrypted IP packet (zero-padded): hand to tap writer
+                        tapq_push(o.data, (u32)o.data_len);
                     }
                 }
                 if (o.data) wgt_buf_free(o.data, o.data_len);
             }
         }
         if (r.data) wgt_buf_free(r.data, r.data_len);
+        prof_cycles[3] += rdtsc() - t0;
+        t0 = rdtsc();
         for (i32 i = 0; i < G.npeers; i++) drain_events(G.peers + i);
+        prof_cycles[4] += rdtsc() - t0;
         LeaveCriticalSection(&G.lock);
     }
     return 0;
 }
 
-// TAP reader: IP packet -> encrypt -> UDP
+// TAP reader: IP packet -> encrypt -> UDP.
+// NRD overlapped reads stay armed so the driver copies packets into our
+// buffers while the crypto path is busy; each completed read signals an
+// event harvested with WaitForMultipleObjects.
+enum { NRD = 8 };
 static DWORD WINAPI tap_thread(void *)
 {
-    u8 buf[2048];
-    for (;;) {
-        DWORD n = 0;
-        OVERLAPPED ov = {};
-        ov.hEvent = CreateEventW(0, TRUE, FALSE, 0);
-        if (!ReadFile(G.tap, buf, sizeof(buf), &n, &ov)) {
-            if (GetLastError() != ERROR_IO_PENDING
-                || !GetOverlappedResult(G.tap, &ov, &n, TRUE)) {
-                CloseHandle(ov.hEvent);
-                tlog("tap read failed, stopping reader\n");
-                return 0;
-            }
+    static u8 bufs[NRD][2048];
+    static OVERLAPPED ovs[NRD];
+    static HANDLE evs[NRD];
+    for (i32 i = 0; i < NRD; i++) {
+        evs[i] = CreateEventW(0, TRUE, FALSE, 0);
+        ovs[i].hEvent = evs[i];
+        if (!ReadFile(G.tap, bufs[i], sizeof(bufs[i]), 0, &ovs[i])
+            && GetLastError() != ERROR_IO_PENDING) {
+            tlog("tap read failed, stopping reader\n");
+            return 0;
         }
-        CloseHandle(ov.hEvent);
-        if (n < 20 || (buf[0] >> 4) != 4) continue;
-        u32 dst = ntohl(*(u32 *)(buf + 16));
-        EnterCriticalSection(&G.lock);
-        Peer *p = peer_for_dst(dst);
-        if (p && p->ep.sin_addr.s_addr) {
-            WgtOut o = {};
-            i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(), buf, (i32)n, &o);
-            if (!rc && o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
-            if (o.data) wgt_buf_free(o.data, o.data_len);
-        }
-        LeaveCriticalSection(&G.lock);
     }
-    return 0;
+    for (;;) {
+        u64 t0 = rdtsc();
+        DWORD k = WaitForMultipleObjects(NRD, evs, FALSE, INFINITE);
+        prof_cycles[5] += rdtsc() - t0;
+        if (k < WAIT_OBJECT_0 || k >= WAIT_OBJECT_0 + NRD) return 0;
+        k -= WAIT_OBJECT_0;
+        DWORD n = 0;
+        if (!GetOverlappedResult(G.tap, &ovs[k], &n, FALSE)) continue;
+        if (n >= 20 && (bufs[k][0] >> 4) == 4) {
+            prof_count[5]++;
+            u32 dst = ntohl(*(u32 *)(bufs[k] + 16));
+            t0 = rdtsc();
+            EnterCriticalSection(&G.lock);
+            prof_cycles[6] += rdtsc() - t0;
+            t0 = rdtsc();
+            Peer *p = peer_for_dst(dst);
+            if (p && p->ep.sin_addr.s_addr) {
+                WgtOut o = {};
+                i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(),
+                                         bufs[k], (i32)n, &o);
+                prof_cycles[7] += rdtsc() - t0;
+                t0 = rdtsc();
+                if (!rc && o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
+                if (o.data) wgt_buf_free(o.data, o.data_len);
+            }
+            prof_cycles[8] += rdtsc() - t0;
+            LeaveCriticalSection(&G.lock);
+        }
+        t0 = rdtsc();
+        if (!ReadFile(G.tap, bufs[k], sizeof(bufs[k]), 0, &ovs[k])
+            && GetLastError() != ERROR_IO_PENDING) {
+            tlog("tap read failed, stopping reader\n");
+            return 0;
+        }
+        prof_cycles[9] += rdtsc() - t0;
+    }
 }
 
 // timers: drive handshake retries, rekey, keepalive
@@ -547,6 +680,18 @@ static void uapi_dump(bufout *b)
         print(b, (i64)p->tx);
         print(b, "\npersistent_keepalive_interval=");
         print(b, (i64)p->keepalive);
+        print(b, "\n");
+    }
+    print(b, "tsc_per_ms=");
+    print(b, (i64)G.tsc_per_ms);
+    print(b, "\n");
+    for (i32 i = 0; i < 12; i++) {
+        print(b, "prof_");
+        print(b, (i64)i);
+        print(b, "=");
+        print(b, (i64)prof_cycles[i]);
+        print(b, "/");
+        print(b, (i64)prof_count[i]);
         print(b, "\n");
     }
     print(b, "errno=0\n\n");
@@ -737,6 +882,9 @@ static i32 cmd_run(Conf *c)
     // UDP socket
     SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (udp == INVALID_SOCKET) die("socket failed\n");
+    i32 sbuf = 256 << 10;
+    setsockopt(udp, SOL_SOCKET, SO_RCVBUF, (const char *)&sbuf, 4);
+    setsockopt(udp, SOL_SOCKET, SO_SNDBUF, (const char *)&sbuf, 4);
     sockaddr_in bind_addr = {};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_port = htons((u16)c->listen);
@@ -797,16 +945,32 @@ static i32 cmd_run(Conf *c)
         if (o.data) wgt_buf_free(o.data, o.data_len);
     }
 
+    tq.have = CreateEventW(0, FALSE, FALSE, 0);
+    tq.room = CreateEventW(0, FALSE, FALSE, 0);
+    uq.have = CreateEventW(0, FALSE, FALSE, 0);
+    uq.room = CreateEventW(0, FALSE, FALSE, 0);
+
+    {   // calibrate rdtsc (cycles per millisecond)
+        u64 a = rdtsc();
+        Sleep(200);
+        G.tsc_per_ms = (rdtsc() - a) / 200;
+        if (!G.tsc_per_ms) G.tsc_per_ms = 1;
+    }
+
     tlog("tunnel up\n");
     HANDLE t1 = CreateThread(0, 0, udp_thread, 0, 0, 0);
     HANDLE t2 = CreateThread(0, 0, tap_thread, 0, 0, 0);
     HANDLE t3 = CreateThread(0, 0, timer_thread, 0, 0, 0);
     HANDLE t4 = CreateThread(0, 0, pipe_thread, 0, 0, 0);
+    HANDLE t5 = CreateThread(0, 0, tapw_thread, 0, 0, 0);
+    HANDLE t6 = CreateThread(0, 0, udpw_thread, 0, 0, 0);
     WaitForSingleObject(G.quit, INFINITE);
     if (t1) TerminateThread(t1, 0);
     if (t2) TerminateThread(t2, 0);
     if (t3) TerminateThread(t3, 0);
     if (t4) TerminateThread(t4, 0);
+    if (t5) TerminateThread(t5, 0);
+    if (t6) TerminateThread(t6, 0);
     // remove routes
     if (idx) {
         for (i32 i = 0; i < c->npeers; i++)
@@ -915,6 +1079,8 @@ static i32 cmd_bench(Arena *a, Slice<s8> args)
             die("bind/listen failed\n");
         SOCKET c = accept(s, 0, 0);
         if (c == INVALID_SOCKET) die("accept failed\n");
+        i32 bs = 1 << 20;
+        setsockopt(c, SOL_SOCKET, SO_RCVBUF, (const char *)&bs, 4);
         u64 total = 0;
         i64 t0 = mono_ms();
         for (;;) {
@@ -933,6 +1099,8 @@ static i32 cmd_bench(Arena *a, Slice<s8> args)
         sa.sin_port = htons((u16)port);
         u32 m;
         sa.sin_addr.s_addr = htonl(parse_ipv4(args[3], &m));
+        i32 bs = 1 << 20;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&bs, 4);
         if (connect(s, (sockaddr *)&sa, sizeof(sa))) die("connect failed\n");
         u64 total = 0, goal = (u64)mb << 20;
         i64 t0 = mono_ms();
@@ -946,8 +1114,54 @@ static i32 cmd_bench(Arena *a, Slice<s8> args)
         // drain until the peer closes so its byte count completes
         while (recv(s, (char *)buf, 1 << 16, 0) > 0);
         bench_report(s8{"sent     "}, total, t0);
+    } else if (args[2] == "usink" && args.len > 3) {
+        closesocket(s);
+        s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        i64 port = 0;
+        parse_int(args[3], &port);
+        sockaddr_in sa = {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((u16)port);
+        if (bind(s, (sockaddr *)&sa, sizeof(sa))) die("bind failed\n");
+        i32 tv = 3000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, 4);
+        u64 total = 0, pkts = 0;
+        i64 t0 = mono_ms();
+        for (;;) {
+            i32 n = recvfrom(s, (char *)buf, 1 << 16, 0, 0, 0);
+            if (n <= 0) break;
+            total += (u64)n;
+            pkts++;
+        }
+        bench_report(s8{"received "}, total, t0);
+        print(out, pkts < 0 ? 0 : (i64)pkts);
+        print(out, " packets\n");
+        flush(out);
+    } else if (args[2] == "usend" && args.len > 5) {
+        closesocket(s);
+        s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        i64 port = 0, mb = 0;
+        parse_int(args[4], &port);
+        parse_int(args[5], &mb);
+        sockaddr_in sa = {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((u16)port);
+        u32 m;
+        sa.sin_addr.s_addr = htonl(parse_ipv4(args[3], &m));
+        u64 total = 0, goal = (u64)mb << 20, pkts = 0;
+        i64 t0 = mono_ms();
+        while (total < goal) {
+            if (sendto(s, (const char *)buf, 1400, 0,
+                       (sockaddr *)&sa, sizeof(sa)) <= 0) die("sendto failed\n");
+            total += 1400;
+            pkts++;
+        }
+        bench_report(s8{"sent     "}, total, t0);
+        print(out, (i64)pkts);
+        print(out, " packets\n");
+        flush(out);
     } else {
-        die("usage: wg bench sink <port> | send <ip> <port> <mb>\n");
+        die("usage: wg bench sink|usink <port> | send|usend <ip> <port> <mb>\n");
     }
     closesocket(s);
     WSACleanup();
