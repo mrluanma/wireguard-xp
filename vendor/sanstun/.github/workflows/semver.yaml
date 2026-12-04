@@ -1,0 +1,24 @@
+name: Semver
+
+on:
+  pull_request:
+    branches: ["main"]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  semver-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: false
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: cargo-semver-checks
+      - run: cargo semver-checks

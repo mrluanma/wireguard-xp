@@ -1,0 +1,1006 @@
+/* wg — WireGuard for Windows XP: tunnel engine + CLI.
+ * Freestanding: no CRT (-nostdlib), entry mainCRTStartup.
+ *
+ *   wg genkey            print a new private key (base64)
+ *   wg pubkey            stdin private key -> public key
+ *   wg selftest          in-process handshake/packet roundtrip (no net)
+ *   wg run <conf>        run a tunnel (foreground; control pipe \\.\pipe\wgxp-<name>)
+ *   wg show <name>       query a running tunnel (UAPI dump)
+ *   wg down <name>       stop a running tunnel
+ */
+
+#include "wgbase.h"
+#include "wgtun.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+
+// ---------------------------------------------------------------------------
+// host services for the Rust staticlib
+
+extern "C" u8 *wg_alloc(size_t size, size_t align)
+{
+    size_t extra = align + sizeof(void *);
+    void *base = HeapAlloc(GetProcessHeap(), 0, size + extra);
+    if (!base) return 0;
+    uptr p = ((uptr)base + sizeof(void *) + align - 1) & ~(uptr)(align - 1);
+    *(void **)(p - sizeof(void *)) = base;
+    return (u8 *)p;
+}
+extern "C" void wg_free(u8 *p, size_t, size_t)
+{
+    if (p) HeapFree(GetProcessHeap(), 0, *(void **)(p - sizeof(void *)));
+}
+extern "C" __declspec(noreturn) void wg_panic(const u8 *msg, size_t len)
+{
+    DWORD n;
+    HANDLE errh = GetStdHandle(STD_ERROR_HANDLE);
+    WriteFile(errh, "rust panic: ", 12, &n, 0);
+    WriteFile(errh, msg, (DWORD)len, &n, 0);
+    WriteFile(errh, "\n", 1, &n, 0);
+    ExitProcess(3);
+}
+
+// ---------------------------------------------------------------------------
+
+static Arena  *perm;
+static bufout *out, *err;
+
+static void die(s8 msg)
+{
+    print(err, "wg: ");
+    print(err, msg);
+    print(err, "\n");
+    flush(err);
+    ExitProcess(1);
+}
+
+static void rand32(u8 *o)
+{
+    HCRYPTPROV h;
+    if (!CryptAcquireContextW(&h, 0, 0, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)
+        || !CryptGenRandom(h, 32, o)) {
+        die("CryptGenRandom failed\n");
+    }
+    CryptReleaseContext(h, 0);
+}
+
+static s8  b64key(Arena *a, const u8 *key) { return b64encode(a, key, 32); }
+
+static b32 unb64key(s8 s, u8 *o)
+{
+    size n;
+    return b64decode(s, o, 32, &n) && n == 32;
+}
+
+// ---------------------------------------------------------------------------
+// config (wg-quick INI subset)
+
+struct Cidr { u32 ip, mask; };
+
+struct PeerCfg {
+    u8   pub[32], psk[32];
+    b32  has_psk = false;
+    s8   endpoint = {};
+    s8   allowed;                    // "a.b.c.d/n,x.y.z.w/m"
+    u32  keepalive = 0;
+    Cidr cidrs[8];
+    i32  ncidrs = 0;
+};
+
+struct Conf {
+    s8      name;
+    u8      priv[32];
+    u32     listen = 0;
+    u32     ip = 0, mask = 0;
+    s8      dns = {};
+    PeerCfg peers[8];
+    i32     npeers = 0;
+};
+
+static u32 parse_ipv4(s8 s, u32 *mask)   // "a.b.c.d[/n]" -> host order; mask defaults /32
+{
+    u32 v = 0;
+    i64 num;
+    *mask = 0xffffffffu;
+    size i = 0;
+    for (i32 part = 0; part < 4; part++) {
+        size j = i;
+        while (j < s.len && s.data[j] != '.' && s.data[j] != '/') j++;
+        if (!parse_int(s8{s.data + i, j - i}, &num) || num < 0 || num > 255) return 0;
+        v = v << 8 | (u32)num;
+        if (part < 3) {
+            if (j >= s.len || s.data[j] != '.') return 0;
+            i = j + 1;
+        } else if (j < s.len && s.data[j] == '/') {
+            size k = j + 1;
+            while (k < s.len && s.data[k] != ' ' && s.data[k] != ',') k++;
+            i64 bits;
+            if (!parse_int(s8{s.data + j + 1, k - j - 1}, &bits) || bits < 0 || bits > 32)
+                return 0;
+            *mask = bits ? 0xffffffffu << (32 - bits) : 0;
+            i = k;
+        } else {
+            i = j;
+        }
+    }
+    return v;
+}
+
+static s8 csv_next(s8 *cursor)
+{
+    s8 c = *cursor;
+    size i = 0;
+    while (i < c.len && c.data[i] != ',') i++;
+    s8 tok = s8{c.data, i};
+    *cursor = s8{c.data + (i < c.len ? i + 1 : i), c.len - (i < c.len ? i + 1 : i)};
+    return trim(tok);
+}
+
+static Conf *parse_conf(Arena *a, s8 path)
+{
+    Arena tmp(*a);
+    wchar_t *wpath = towide(&tmp, path);
+    s8 text = slurp(a, wpath);
+    if (!text.data) die("cannot read config\n");
+    Conf *c = alloc<Conf>(a);
+    PeerCfg *peer = 0;
+
+    size i = 0;
+    while (i < text.len) {
+        size j = i;
+        while (j < text.len && text.data[j] != '\n') j++;
+        s8 line = trim(s8{text.data + i, j - i});
+        i = j + 1;
+        if (!line.len || line.data[0] == '#' || line.data[0] == ';') continue;
+
+        if (line.data[0] == '[') {
+            s8 sec = trim(s8{line.data + 1, line.len - 2});
+            peer = 0;
+            if (sec == "Peer") {
+                if (c->npeers == countof(c->peers)) die("too many peers\n");
+                peer = c->peers + c->npeers++;
+            }
+            continue;
+        }
+        size eq = 0;
+        while (eq < line.len && line.data[eq] != '=') eq++;
+        if (eq == line.len) continue;
+        s8 key = trim(s8{line.data, eq});
+        s8 val = trim(s8{line.data + eq + 1, line.len - eq - 1});
+
+        if (!peer) {  // [Interface]
+            if (key == "PrivateKey") {
+                if (!unb64key(val, c->priv)) die("bad PrivateKey\n");
+            } else if (key == "Address") {
+                s8 cur = val;
+                for (s8 t = csv_next(&cur); t.len; t = csv_next(&cur)) {
+                    if (t.len > 3 && (t.data[0] - '0') < 10) {   // first ipv4 cidr
+                        if (!c->ip) c->ip = parse_ipv4(t, &c->mask);
+                    }
+                }
+                if (!c->ip) die("no IPv4 Address\n");
+            } else if (key == "ListenPort") {
+                i64 v; if (parse_int(val, &v)) c->listen = (u32)v;
+            } else if (key == "DNS") {
+                c->dns = copy(a, val);
+            }
+        } else {      // [Peer]
+            if (key == "PublicKey") {
+                if (!unb64key(val, peer->pub)) die("bad PublicKey\n");
+            } else if (key == "PresharedKey") {
+                if (!unb64key(val, peer->psk)) die("bad PresharedKey\n");
+                peer->has_psk = true;
+            } else if (key == "Endpoint") {
+                peer->endpoint = copy(a, val);
+            } else if (key == "AllowedIPs") {
+                peer->allowed = copy(a, val);
+                s8 cur = val;
+                for (s8 t = csv_next(&cur); t.len && peer->ncidrs < countof(peer->cidrs);
+                     t = csv_next(&cur)) {
+                    Cidr *cd = peer->cidrs + peer->ncidrs;
+                    cd->ip = parse_ipv4(t, &cd->mask);
+                    cd->ip &= cd->mask;
+                    peer->ncidrs++;
+                }
+            } else if (key == "PersistentKeepalive") {
+                i64 v; if (parse_int(val, &v) && v > 0 && v < 65536)
+                    peer->keepalive = (u32)v;
+            }
+        }
+    }
+    // name = file stem
+    s8 base = path;
+    for (size k = 0; k < path.len; k++)
+        if (path.data[k] == '/' || path.data[k] == '\\') base = s8{path.data + k + 1, path.len - k - 1};
+    size dot = base.len;
+    while (dot && base.data[dot - 1] != '.') dot--;
+    c->name = copy(a, s8{base.data, dot ? dot - 1 : base.len});
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// TAP adapter (tap0901, NDIS5)
+
+#define TAP_CONTROL_CODE(request, method) \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, request, method, FILE_ANY_ACCESS)
+#define TAP_IOCTL_GET_MAC        TAP_CONTROL_CODE(1, METHOD_BUFFERED)
+#define TAP_IOCTL_GET_VERSION    TAP_CONTROL_CODE(2, METHOD_BUFFERED)
+#define TAP_IOCTL_GET_MTU        TAP_CONTROL_CODE(3, METHOD_BUFFERED)
+#define TAP_IOCTL_GET_INFO       TAP_CONTROL_CODE(4, METHOD_BUFFERED)
+#define TAP_IOCTL_CONFIG_POINT_TO_POINT TAP_CONTROL_CODE(5, METHOD_BUFFERED)
+#define TAP_IOCTL_SET_MEDIA_STATUS        TAP_CONTROL_CODE(6, METHOD_BUFFERED)
+#define TAP_IOCTL_CONFIG_DHCP_MASQ        TAP_CONTROL_CODE(7, METHOD_BUFFERED)
+#define TAP_IOCTL_GET_LOG_LINE            TAP_CONTROL_CODE(8, METHOD_BUFFERED)
+#define TAP_IOCTL_CONFIG_DHCP_SET_OPT     TAP_CONTROL_CODE(9, METHOD_BUFFERED)
+#define TAP_IOCTL_CONFIG_TUN              TAP_CONTROL_CODE(10, METHOD_BUFFERED)
+
+static s8 tap_guid(Arena *a)
+{
+    HKEY cls;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                      L"{4D36E972-E325-11CE-BFC1-08002BE10318}",
+                      0, KEY_READ, &cls)) {
+        return s8{};
+    }
+    for (DWORD idx = 0;; idx++) {
+        wchar_t sub[16];
+        DWORD sublen = countof(sub);
+        if (RegEnumKeyExW(cls, idx, sub, &sublen, 0, 0, 0, 0)) break;
+        wchar_t key[128];
+        lstrcpyW(key, sub);
+        HKEY k;
+        if (RegOpenKeyExW(cls, key, 0, KEY_READ, &k)) continue;
+        char comp[64];
+        DWORD clen = sizeof(comp), typ = 0;
+        LONG ok = RegQueryValueExA(k, "ComponentId", 0, &typ, (LPBYTE)comp, &clen);
+        if (ok || (lstrcmpA(comp, "tap0901") && lstrcmpA(comp, "tap0801"))) {
+            RegCloseKey(k);
+            continue;
+        }
+        wchar_t guid[64];
+        DWORD glen = sizeof(guid);
+        ok = RegQueryValueExW(k, L"NetCfgInstanceId", 0, 0, (LPBYTE)guid, &glen);
+        RegCloseKey(k);
+        if (!ok) return fromwide(a, guid, lstrlenW(guid));
+    }
+    RegCloseKey(cls);
+    return s8{};
+}
+
+static HANDLE tap_open(s8 guid)
+{
+    s8 path;
+    {
+        u8 buf[64];
+        size n = 0;
+        memcpy(buf, "\\\\.\\Global\\", 11); n = 11;
+        memcpy(buf + n, guid.data, guid.len); n += guid.len;
+        memcpy(buf + n, ".tap", 4); n += 4;
+        path = s8{buf, n};
+        HANDLE h = CreateFileW(towide(perm, path), GENERIC_READ | GENERIC_WRITE,
+                               0, 0, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, 0);
+        return h;
+    }
+}
+
+static b32 tap_ioctl(HANDLE tap, DWORD code, void *in, DWORD inlen, void *outb, DWORD outlen)
+{
+    OVERLAPPED ov = {};
+    ov.hEvent = CreateEventW(0, TRUE, FALSE, 0);
+    DWORD got = 0;
+    b32 ok = DeviceIoControl(tap, code, in, inlen, outb, outlen, &got, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(tap, &ov, &got, TRUE);
+    }
+    CloseHandle(ov.hEvent);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// tunnel runtime
+
+struct Peer : PeerCfg {
+    i32           tid = 0;
+    sockaddr_in   ep = {};        // current endpoint (0 if unknown)
+    s8            ep_host = {};   // configured "host" (for re-resolve)
+    b32           up = false;     // established once
+    u64           rx = 0, tx = 0;
+    i64           last_hs = 0;    // unix ms of last established
+};
+
+struct Tun {
+    wgt_iface *iface;
+    Conf      *conf;
+    Peer      *peers;
+    i32        npeers;
+    HANDLE     tap;
+    SOCKET     udp;
+    u32        tun_remote;        // remote end of the p2p link
+    u32        if_index;
+    HANDLE     quit;              // event: set to stop
+    CRITICAL_SECTION lock;
+    s8         log[32];
+    i32        log_head = 0, log_len = 0;
+};
+
+static Tun G;
+
+static void tlog(s8 msg)
+{
+    EnterCriticalSection(&G.lock);
+    G.log[G.log_head] = copy(perm, msg);
+    G.log_head = (G.log_head + 1) % countof(G.log);
+    if (G.log_len < countof(G.log)) G.log_len++;
+    LeaveCriticalSection(&G.lock);
+    print(out, msg);
+    print(out, "\n");
+    flush(out);
+}
+
+static Peer *peer_by_pub(const u8 *pub)
+{
+    for (i32 i = 0; i < G.npeers; i++)
+        if (!memcmp(G.peers[i].pub, pub, 32)) return G.peers + i;
+    return 0;
+}
+
+static Peer *peer_by_tid(u32 tid)
+{
+    for (i32 i = 0; i < G.npeers; i++)
+        if (G.peers[i].tid == (i32)tid) return G.peers + i;
+    return 0;
+}
+
+static Peer *peer_for_dst(u32 dst)    // longest-prefix match in allowed IPs
+{
+    Peer *best = 0;
+    u32 bestmask = 0;
+    for (i32 i = 0; i < G.npeers; i++)
+        for (i32 c = 0; c < G.peers[i].ncidrs; c++) {
+            Cidr *cd = G.peers[i].cidrs + c;
+            if ((dst & cd->mask) == cd->ip && (!best || cd->mask > bestmask)) {
+                best = G.peers + i;
+                bestmask = cd->mask;
+            }
+        }
+    return best;
+}
+
+static void udp_send(Peer *p, const sockaddr_in *to, const u8 *data, i32 len)
+{
+    sendto(G.udp, (const char *)data, len, 0, (const sockaddr *)to, sizeof(*to));
+    p->tx += len;
+}
+
+static void drain_events(Peer *p)
+{
+    for (;;) {
+        WgtOut o = {};
+        if (wgt_poll_event(G.iface, (u32)p->tid, &o) || !o.kind) break;
+        if ((o.kind == 1 || o.kind == 2) && p->ep.sin_addr.s_addr) {
+            udp_send(p, &p->ep, o.data, o.data_len);
+        }
+        if (o.kind == 3) {
+            p->up = true;
+            p->last_hs = now_ms();
+            tlog("peer handshake established\n");
+        } else if (o.kind == 4) {
+            tlog("peer connection expired, re-creating tunnel\n");
+            wgt_tunnel_drop(G.iface, (u32)p->tid);
+            p->tid = wgt_tunnel_new(G.iface, p->pub,
+                                    p->has_psk ? p->psk : 0, p->keepalive, now_ms());
+            p->up = false;
+            WgtOut kick = {};
+            wgt_initiate(G.iface, (u32)p->tid, now_ms(), &kick);
+            if (kick.kind == 1 && p->ep.sin_addr.s_addr)
+                udp_send(p, &p->ep, kick.data, kick.data_len);
+            if (kick.data) wgt_buf_free(kick.data, kick.data_len);
+        }
+        if (o.data) wgt_buf_free(o.data, o.data_len);
+    }
+}
+
+// UDP reader: datagram -> sanstun -> action
+static DWORD WINAPI udp_thread(void *)
+{
+    u8 buf[2048];
+    sockaddr_in from;
+    for (;;) {
+        i32 flen = sizeof(from);
+        i32 n = recvfrom(G.udp, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &flen);
+        if (n <= 0) continue;
+        EnterCriticalSection(&G.lock);
+        i64 now = now_ms();
+        WgtRecv r = {};
+        i32 rc = wgt_udp_recv(G.iface, (u8 *)&from.sin_addr.s_addr,
+                              ntohs(from.sin_port), buf, n, now, &r);
+        if (!rc && r.kind == 5) {
+            sendto(G.udp, (const char *)r.data, r.data_len, 0,
+                   (sockaddr *)&from, sizeof(from));
+        } else if (!rc && r.kind >= 1 && r.kind <= 4) {
+            Peer *p = r.kind == 1 ? peer_by_pub(r.peer_key) : peer_by_tid(r.tunnel);
+            if (!p) {
+                wgt_reject(G.iface, r.token);
+            } else {
+                WgtOut o = {};
+                i32 ac = wgt_accept(G.iface, (u32)p->tid, r.token, now, &o);
+                if (!ac) {
+                    // endpoint may now be trusted to have moved here
+                    if (p->ep.sin_addr.s_addr != from.sin_addr.s_addr
+                        || p->ep.sin_port != from.sin_port) {
+                        p->ep = from;
+                    }
+                    p->rx += n;
+                    if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
+                    else if (o.kind == 2) {
+                        // decrypted IP packet (zero-padded): write to tap
+                        DWORD w;
+                        OVERLAPPED ov = {};
+                        WriteFile(G.tap, o.data, o.data_len, &w, &ov);
+                    }
+                }
+                if (o.data) wgt_buf_free(o.data, o.data_len);
+            }
+        }
+        if (r.data) wgt_buf_free(r.data, r.data_len);
+        for (i32 i = 0; i < G.npeers; i++) drain_events(G.peers + i);
+        LeaveCriticalSection(&G.lock);
+    }
+    return 0;
+}
+
+// TAP reader: IP packet -> encrypt -> UDP
+static DWORD WINAPI tap_thread(void *)
+{
+    u8 buf[2048];
+    for (;;) {
+        DWORD n = 0;
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEventW(0, TRUE, FALSE, 0);
+        if (!ReadFile(G.tap, buf, sizeof(buf), &n, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING
+                || !GetOverlappedResult(G.tap, &ov, &n, TRUE)) {
+                CloseHandle(ov.hEvent);
+                tlog("tap read failed, stopping reader\n");
+                return 0;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (n < 20 || (buf[0] >> 4) != 4) continue;
+        u32 dst = ntohl(*(u32 *)(buf + 16));
+        EnterCriticalSection(&G.lock);
+        Peer *p = peer_for_dst(dst);
+        if (p && p->ep.sin_addr.s_addr) {
+            WgtOut o = {};
+            i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(), buf, (i32)n, &o);
+            if (!rc && o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
+            if (o.data) wgt_buf_free(o.data, o.data_len);
+        }
+        LeaveCriticalSection(&G.lock);
+    }
+    return 0;
+}
+
+// timers: drive handshake retries, rekey, keepalive
+static DWORD WINAPI timer_thread(void *)
+{
+    for (;;) {
+        if (WaitForSingleObject(G.quit, 100) == WAIT_OBJECT_0) return 0;
+        EnterCriticalSection(&G.lock);
+        i64 now = now_ms();
+        for (i32 i = 0; i < G.npeers; i++) {
+            Peer *p = G.peers + i;
+            i64 dl = wgt_poll_timeout(G.iface, (u32)p->tid);
+            if (dl >= 0 && dl <= now) {
+                wgt_handle_timeout(G.iface, (u32)p->tid, now);
+            }
+            drain_events(p);
+        }
+        LeaveCriticalSection(&G.lock);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// control pipe: UAPI-ish text protocol
+//   get=1\n\n -> dump, errno=0\n\n
+//   down=1\n\n -> errno=0\n\n then shutdown
+//   log=1\n\n -> recent log lines, errno=0\n\n
+
+static void uapi_dump(bufout *b)
+{
+    EnterCriticalSection(&G.lock);
+    u8 pub[32];
+    wgt_iface_public(G.iface, pub);
+    print(b, "private_key=");
+    print(b, b64key(perm, G.conf->priv));
+    print(b, "\npublic_key=");
+    print(b, b64key(perm, pub));
+    print(b, "\nlisten_port=");
+    print(b, (i64)G.conf->listen);
+    print(b, "\n");
+    for (i32 i = 0; i < G.npeers; i++) {
+        Peer *p = G.peers + i;
+        print(b, "public_key=");
+        print(b, b64key(perm, p->pub));
+        print(b, "\nendpoint=");
+        if (p->ep.sin_addr.s_addr) {
+            u32 a = ntohl(p->ep.sin_addr.s_addr);
+            print(b, (i64)(a >> 24)); print(b, ".");
+            print(b, (i64)(a >> 16 & 255)); print(b, ".");
+            print(b, (i64)(a >> 8 & 255)); print(b, ".");
+            print(b, (i64)(a & 255)); print(b, ":");
+            print(b, (i64)ntohs(p->ep.sin_port));
+        } else {
+            print(b, "(none)");
+        }
+        print(b, "\nallowed_ip=");
+        print(b, p->allowed);
+        print(b, "\nlatest_handshake=");
+        print(b, p->last_hs / 1000);
+        print(b, "\ntransfer_rx=");
+        print(b, (i64)p->rx);
+        print(b, "\ntransfer_tx=");
+        print(b, (i64)p->tx);
+        print(b, "\npersistent_keepalive_interval=");
+        print(b, (i64)p->keepalive);
+        print(b, "\n");
+    }
+    print(b, "errno=0\n\n");
+    LeaveCriticalSection(&G.lock);
+}
+
+static DWORD WINAPI pipe_conn(void *arg)
+{
+    HANDLE h = (HANDLE)arg;
+    u8 cmd[256];
+    DWORD n = 0;
+    if (!ReadFile(h, cmd, sizeof(cmd), &n, 0) || !n) {
+        CloseHandle(h);
+        return 0;
+    }
+    // big buffer: must not live on the stack — a >4KB frame skips the stack
+    // guard page (no chkstk in this build) and faults on thread entry
+    u8 *reply = (u8 *)HeapAlloc(GetProcessHeap(), 0, 8192);
+    bufout b = {reply, 0, 8192, h};
+    if (!memcmp(cmd, "get=1", 5)) {
+        uapi_dump(&b);
+    } else if (!memcmp(cmd, "down=1", 6)) {
+        print(&b, "errno=0\n\n");
+        SetEvent(G.quit);
+    } else if (!memcmp(cmd, "log=1", 5)) {
+        EnterCriticalSection(&G.lock);
+        for (i32 i = 0; i < G.log_len; i++) {
+            i32 k = (G.log_head - G.log_len + i + (i32)countof(G.log)) % (i32)countof(G.log);
+            print(&b, G.log[k]);
+            print(&b, "\n");
+        }
+        LeaveCriticalSection(&G.lock);
+        print(&b, "errno=0\n\n");
+    } else {
+        print(&b, "errno=1\n\n");
+    }
+    DWORD w;
+    WriteFile(h, b.buf, (DWORD)b.len, &w, 0);
+    FlushFileBuffers(h);
+    DisconnectNamedPipe(h);
+    CloseHandle(h);
+    HeapFree(GetProcessHeap(), 0, reply);
+    return 0;
+}
+
+static DWORD WINAPI pipe_thread(void *)
+{
+    // own buffer for the name — no arena use here (shared perm is not thread-safe)
+    wchar_t wname[128];
+    lstrcpyW(wname, L"\\\\.\\pipe\\wgxp-");
+    i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)G.conf->name.data,
+                                 (i32)G.conf->name.len, wname + 14, 110);
+    wname[14 + nl] = 0;
+    for (;;) {
+        HANDLE h = CreateNamedPipeW(wname, PIPE_ACCESS_DUPLEX,
+                                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                    8, 8192, 8192, 0, 0);
+        if (h == INVALID_HANDLE_VALUE) {
+            tlog("CreateNamedPipe failed\n");
+            return 0;
+        }
+        if (WaitForSingleObject(G.quit, 0) == WAIT_OBJECT_0) {
+            CloseHandle(h);
+            return 0;
+        }
+        ConnectNamedPipe(h, 0);
+        HANDLE t = CreateThread(0, 0, pipe_conn, h, 0, 0);
+        if (t) CloseHandle(t);
+    }
+    return 0;
+}
+
+static s8 uapi_call(Arena *a, s8 name, const char *cmd)
+{
+    wchar_t wname[128];
+    lstrcpyW(wname, L"\\\\.\\pipe\\wgxp-");
+    i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)name.data, (i32)name.len,
+                                 wname + 14, 110);
+    wname[14 + nl] = 0;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (i32 i = 0; i < 30 && h == INVALID_HANDLE_VALUE; i++) {
+        h = CreateFileW(wname, GENERIC_READ | GENERIC_WRITE, 0, 0,
+                        OPEN_EXISTING, 0, 0);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_PIPE_BUSY) break;
+            WaitNamedPipeW(wname, 2000);
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) return s8{};
+    DWORD w;
+    WriteFile(h, cmd, (DWORD)strlen(cmd), &w, 0);
+    FlushFileBuffers(h);
+    u8  *rbuf = alloc<u8>(a, 1 << 16);
+    DWORD got = 0;
+    ReadFile(h, rbuf, 1 << 16, &got, 0);
+    CloseHandle(h);
+    return s8{rbuf, (size)got};
+}
+
+// ---------------------------------------------------------------------------
+
+static void set_dns(s8 guid, s8 dns)
+{
+    // HKLM\...\Tcpip\Parameters\Interfaces\{guid} : NameServer = "1.1.1.1,8.8.8.8"
+    s8 cur = dns;
+    u8 flat[128];
+    size n = 0;
+    for (s8 t = csv_next(&cur); t.len && n + t.len + 1 < sizeof(flat); t = csv_next(&cur)) {
+        memcpy(flat + n, t.data, t.len); n += t.len;
+        flat[n++] = ' ';
+    }
+    if (!n) return;
+    flat[--n] = 0;
+    wchar_t key[256];
+    lstrcpyW(key, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\");
+    lstrcatW(key, towide(perm, guid));
+    HKEY k;
+    if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, 0, 0, KEY_WRITE, 0, &k, 0)) {
+        RegSetValueExA(k, "NameServer", 0, REG_SZ, flat, (DWORD)n + 1);
+        RegCloseKey(k);
+    }
+}
+
+static u32 adapter_index(s8 guid)
+{
+    IP_ADAPTER_INFO *info = alloc<IP_ADAPTER_INFO>(perm, 16);
+    DWORD len = sizeof(*info) * 16;
+    if (GetAdaptersInfo(info, &len)) return 0;
+    for (IP_ADAPTER_INFO *it = info; it; it = it->Next) {
+        s8 gn = {(u8 *)it->AdapterName, (size)strlen(it->AdapterName)};
+        if (gn == guid) return it->Index;
+    }
+    return 0;
+}
+
+static i32 cmd_run(Conf *c)
+{
+    WSAData wd;
+    if (WSAStartup(MAKEWORD(2, 2), &wd)) die("WSAStartup failed\n");
+
+    memset(&G, 0, sizeof(G));
+    InitializeCriticalSection(&G.lock);
+    G.quit = CreateEventW(0, TRUE, FALSE, 0);
+    G.conf = c;
+
+    // TAP
+    s8 guid = tap_guid(perm);
+    if (!guid.data) die("no TAP-Windows adapter found\n");
+    HANDLE tap = tap_open(guid);
+    if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
+    u32 media = 1;
+    if (!tap_ioctl(tap, TAP_IOCTL_SET_MEDIA_STATUS, &media, 4, 0, 0))
+        die("SET_MEDIA_STATUS failed\n");
+    u8 ver[64] = {};
+    tap_ioctl(tap, TAP_IOCTL_GET_VERSION, 0, 0, ver, sizeof(ver));
+    // TUN subnet mode: {local, network, netmask} — all in network order
+    u32 local = c->ip, mask = c->mask;
+    u32 ep[3] = {htonl(local), htonl(local & mask), htonl(mask)};
+    if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_TUN, ep, sizeof(ep), 0, 0))
+        die("CONFIG_TUN failed\n");
+
+    // adapter is DHCP-enabled: arm the driver's built-in DHCP server so it
+    // hands us `local`; a static AddIPAddress gets dropped on DHCP renew
+    u32 remote = (local & mask) | (~mask & 0xfffffffe); // last usable, fake gw
+    u32 dm[4] = {htonl(local), htonl(mask), htonl(remote), htonl(31536000)};
+    if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_MASQ, dm, sizeof(dm), 0, 0))
+        tlog("DHCP_MASQ failed, adapter may not get an address\n");
+
+    u32 idx = adapter_index(guid);
+    if (idx) {
+        // routes for each allowed cidr via the remote end of the link
+        for (i32 i = 0; i < c->npeers; i++)
+            for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
+                Cidr *cd = c->peers[i].cidrs + k;
+                MIB_IPFORWARDROW r = {};
+                r.dwForwardDest = htonl(cd->ip);
+                r.dwForwardMask = htonl(cd->mask);
+                r.dwForwardNextHop = htonl(remote);
+                r.dwForwardIfIndex = idx;
+                r.dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
+                r.dwForwardProto = MIB_IPPROTO_NETMGMT;
+                r.dwForwardMetric1 = 1;
+                CreateIpForwardEntry(&r);
+            }
+    }
+    if (c->dns.len) set_dns(guid, c->dns);
+
+    // UDP socket
+    SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (udp == INVALID_SOCKET) die("socket failed\n");
+    sockaddr_in bind_addr = {};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_port = htons((u16)c->listen);
+    bind(udp, (sockaddr *)&bind_addr, sizeof(bind_addr));
+    i32 blen = sizeof(bind_addr);
+    if (!getsockname(udp, (sockaddr *)&bind_addr, &blen))
+        c->listen = ntohs(bind_addr.sin_port);
+
+    // runtime state
+    u8 seed[32];
+    rand32(seed);
+    G.iface = wgt_iface_new(seed, c->priv, now_ms());
+    if (!G.iface) die("wgt_iface_new failed\n");
+    G.tap = tap;
+    G.udp = udp;
+    G.tun_remote = remote;
+    G.if_index = idx;
+    G.npeers = c->npeers;
+    G.peers = alloc<Peer>(perm, c->npeers);
+    for (i32 i = 0; i < c->npeers; i++) {
+        (PeerCfg &)G.peers[i] = c->peers[i];
+        Peer *p = G.peers + i;
+        p->ep.sin_family = AF_INET;
+        if (p->endpoint.len) {
+            // split host:port, resolve
+            size colon = p->endpoint.len;
+            while (colon && p->endpoint.data[colon - 1] != ':') colon--;
+            s8 host = {p->endpoint.data, colon ? colon - 1 : 0};
+            s8 port = colon ? s8{p->endpoint.data + colon, p->endpoint.len - colon} : s8{};
+            p->ep_host = host;
+            addrinfo *ai = 0;
+            u8 hbuf[128];
+            if (host.len < sizeof(hbuf)) {
+                memcpy(hbuf, host.data, host.len);
+                hbuf[host.len] = 0;
+                if (!getaddrinfo((char *)hbuf, 0, 0, &ai) && ai) {
+                    p->ep = *(sockaddr_in *)ai->ai_addr;
+                    freeaddrinfo(ai);
+                }
+            }
+            i64 pv;
+            if (parse_int(port, &pv)) p->ep.sin_port = htons((u16)pv);
+        }
+    }
+    for (i32 i = 0; i < G.npeers; i++) {
+        Peer *p = G.peers + i;
+        p->tid = wgt_tunnel_new(G.iface, p->pub, p->has_psk ? p->psk : 0,
+                                p->keepalive, now_ms());
+        if (p->tid <= 0) die("wgt_tunnel_new failed\n");
+    }
+    // kick off handshakes toward configured endpoints
+    for (i32 i = 0; i < G.npeers; i++) {
+        Peer *p = G.peers + i;
+        if (!p->ep.sin_addr.s_addr) continue;
+        WgtOut o = {};
+        wgt_initiate(G.iface, (u32)p->tid, now_ms(), &o);
+        if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
+        if (o.data) wgt_buf_free(o.data, o.data_len);
+    }
+
+    tlog("tunnel up\n");
+    HANDLE t1 = CreateThread(0, 0, udp_thread, 0, 0, 0);
+    HANDLE t2 = CreateThread(0, 0, tap_thread, 0, 0, 0);
+    HANDLE t3 = CreateThread(0, 0, timer_thread, 0, 0, 0);
+    HANDLE t4 = CreateThread(0, 0, pipe_thread, 0, 0, 0);
+    WaitForSingleObject(G.quit, INFINITE);
+    if (t1) TerminateThread(t1, 0);
+    if (t2) TerminateThread(t2, 0);
+    if (t3) TerminateThread(t3, 0);
+    if (t4) TerminateThread(t4, 0);
+    // remove routes
+    if (idx) {
+        for (i32 i = 0; i < c->npeers; i++)
+            for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
+                Cidr *cd = c->peers[i].cidrs + k;
+                MIB_IPFORWARDROW r = {};
+                r.dwForwardDest = htonl(cd->ip);
+                r.dwForwardMask = htonl(cd->mask);
+                r.dwForwardNextHop = htonl(remote);
+                r.dwForwardIfIndex = idx;
+                DeleteIpForwardEntry(&r);
+            }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+static i32 cmd_genkey()
+{
+    u8 priv[32];
+    rand32(priv);
+    print(out, b64key(perm, priv));
+    print(out, "\n");
+    flush(out);
+    return 0;
+}
+
+static i32 cmd_pubkey(Arena *args)
+{
+    u8  *buf = alloc<u8>(args, 1 << 10);
+    DWORD got = 0;
+    ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, 1 << 10, &got, 0);
+    u8 priv[32], pub[32];
+    if (!unb64key(s8{buf, (size)got}, priv)) die("bad private key on stdin\n");
+    if (wgt_x25519_public(priv, pub)) die("x25519_public failed\n");
+    print(out, b64key(perm, pub));
+    print(out, "\n");
+    flush(out);
+    return 0;
+}
+
+static i32 cmd_show(Arena *a, s8 name)
+{
+    s8 reply = uapi_call(a, name, "get=1\n\n");
+    if (!reply.data) die("no such running tunnel\n");
+    // pretty-print a wg-like view
+    print(out, "interface: "); print(out, name); print(out, "\n");
+    s8 cur = reply;
+    while (cur.len) {
+        size j = 0;
+        while (j < cur.len && cur.data[j] != '\n') j++;
+        s8 line = {cur.data, j};
+        cur = s8{cur.data + j + 1, cur.len - j - 1};
+        if (line == "private_key=" || starts_with(line, "private_key=")) continue;
+        if (starts_with(line, "public_key=")) print(out, "peer: ");
+        if (starts_with(line, "transfer_rx=")) print(out, "transfer: ");
+        if (starts_with(line, "transfer_tx=")) continue;
+        print(out, line);
+        print(out, "\n");
+    }
+    flush(out);
+    return 0;
+}
+
+static i32 cmd_down(Arena *a, s8 name)
+{
+    s8 reply = uapi_call(a, name, "down=1\n\n");
+    if (!reply.data) die("no such running tunnel\n");
+    print(out, "tunnel "); print(out, name); print(out, " stopped\n");
+    flush(out);
+    return 0;
+}
+
+static i32 cmd_selftest(Arena *)
+{
+    u8 seed[32], priv[32], pub[32];
+    rand32(seed); rand32(priv);
+    if (wgt_x25519_public(priv, pub)) die("x25519_public failed\n");
+
+    wgt_iface *alice = wgt_iface_new(seed, 0, now_ms());
+    wgt_iface *bob   = wgt_iface_new(seed, priv, now_ms());
+    if (!alice || !bob) die("iface_new failed\n");
+
+    u8 bpub[32], apub[32];
+    if (wgt_iface_public(bob, bpub)) die("iface_public failed\n");
+    wgt_iface_public(alice, apub);
+    i32 at = wgt_tunnel_new(alice, bpub, 0, 25, now_ms());
+    i32 bt = wgt_tunnel_new(bob, apub, 0, 0, now_ms());
+    if (at <= 0 || bt <= 0) die("tunnel_new failed\n");
+
+    WgtOut o = {};
+    if (wgt_initiate(alice, (u32)at, now_ms(), &o) || o.kind != 1)
+        die("initiate produced no datagram\n");
+    WgtRecv r = {};
+    u8 sip[4] = {192, 0, 2, 1};
+    if (wgt_udp_recv(bob, sip, 51820, o.data, o.data_len, now_ms(), &r) || r.kind != 1)
+        die("bob did not see initiation\n");
+    wgt_buf_free(o.data, o.data_len);
+    if (memcmp(r.peer_key, apub, 32)) die("peer key mismatch\n");
+    i32 ac = wgt_accept(bob, bt, r.token, now_ms(), &o);
+    if (ac || o.kind != 1) { print(err, "bob accept: "); print(err, (i64)ac); print(err, "\n"); die("bob produced no response\n"); }
+    if (wgt_udp_recv(alice, sip, 51821, o.data, o.data_len, now_ms(), &r) || r.kind != 2)
+        die("alice did not see response\n");
+    wgt_buf_free(o.data, o.data_len);
+    if (wgt_accept(alice, at, r.token, now_ms(), &o) || o.kind != 1)
+        die("alice produced no confirmation\n");
+    if (wgt_udp_recv(bob, sip, 51820, o.data, o.data_len, now_ms(), &r) || r.kind != 4)
+        die("bob did not see data message\n");
+    wgt_buf_free(o.data, o.data_len);
+    if (wgt_accept(bob, bt, r.token, now_ms(), &o)) die("bob reject keepalive\n");
+
+    u8 pkt[64] = {};
+    pkt[0] = 0x45;
+    *(u16 *)(pkt + 2) = 0x4000;
+    pkt[8] = 64; pkt[9] = 1;
+    memset(pkt + 12, 10, 4); memset(pkt + 16, 10, 4);
+    if (wgt_encapsulate(alice, (u32)at, now_ms(), pkt, sizeof(pkt), &o) || o.kind != 1)
+        die("encapsulate failed\n");
+    if (wgt_udp_recv(bob, sip, 51820, o.data, o.data_len, now_ms(), &r) || r.kind != 4)
+        die("bob did not see packet\n");
+    wgt_buf_free(o.data, o.data_len);
+    if (wgt_accept(bob, bt, r.token, now_ms(), &o) || o.kind != 2)
+        die("decapsulate failed\n");
+    if (o.data_len != 64 || memcmp(o.data, pkt, 64)) die("plaintext mismatch\n");
+    wgt_buf_free(o.data, o.data_len);
+
+    if (wgt_handshake_age_ms(alice, (u32)at, now_ms()) < 0) die("no session age\n");
+    wgt_iface_free(alice);
+    wgt_iface_free(bob);
+    print(out, "selftest ok: handshake + packet roundtrip through sanstun\n");
+    flush(out);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+static Slice<s8> getargs(Arena *a)
+{
+    int argc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    Slice<s8> r = {alloc<s8>(a, argc), (size)argc};
+    for (size i = 0; i < r.len; i++) {
+        r[i] = fromwide(a, wargv[i], (size)lstrlenW(wargv[i]));
+    }
+    LocalFree(wargv);
+    return r;
+}
+
+static LONG WINAPI oncrash(EXCEPTION_POINTERS *ep)
+{
+    u8 b[160];
+    i32 l = 0;
+    const char *m = "CRASH code=";
+    memcpy(b + l, m, strlen(m)); l += (i32)strlen(m);
+    u32 code = (u32)ep->ExceptionRecord->ExceptionCode;
+    for (i32 i = 7; i >= 0; i--) b[l++] = (u8)"0123456789abcdef"[(code >> (i * 4)) & 15];
+    memcpy(b + l, " addr=", 6); l += 6;
+    uptr addr = (uptr)ep->ExceptionRecord->ExceptionAddress;
+    for (i32 i = 7; i >= 0; i--) b[l++] = (u8)"0123456789abcdef"[(addr >> (i * 4)) & 15];
+    b[l++] = '\n';
+    DWORD n;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, l, &n, 0);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+extern "C" void mainCRTStartup(void)
+{
+    SetUnhandledExceptionFilter(oncrash);
+    void *mem = VirtualAlloc(0, 64 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Arena a0{(u8 *)mem, 64 << 20};
+    perm = &a0;
+    out  = newbufout(perm, GetStdHandle(STD_OUTPUT_HANDLE));
+    err  = newbufout(perm, GetStdHandle(STD_ERROR_HANDLE));
+
+    Slice<s8> args = getargs(perm);
+    if (args.len < 2) {
+        print(err, "usage: wg genkey|pubkey|selftest|run <conf>|show <name>|down <name>\n");
+        flush(err);
+        ExitProcess(1);
+    }
+    s8 cmd = args[1];
+    if (cmd == "genkey")        ExitProcess(cmd_genkey());
+    else if (cmd == "pubkey")   ExitProcess(cmd_pubkey(perm));
+    else if (cmd == "selftest") ExitProcess(cmd_selftest(perm));
+    else if (cmd == "run" && args.len > 2) {
+        Conf *c = parse_conf(perm, args[2]);
+        ExitProcess(cmd_run(c));
+    } else if (cmd == "show" && args.len > 2) {
+        ExitProcess(cmd_show(perm, args[2]));
+    } else if (cmd == "down" && args.len > 2) {
+        ExitProcess(cmd_down(perm, args[2]));
+    }
+    print(err, "wg: unknown command\n");
+    flush(err);
+    ExitProcess(1);
+}

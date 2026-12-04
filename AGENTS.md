@@ -1,0 +1,57 @@
+# wireguard-xp
+
+WireGuard client for Windows XP (i386), nullprogram/skeeto coding style
+(freestanding `-nostdlib` C++, arenas, counted `s8` strings, no STL).
+
+## Layout
+
+- `wgtun/` — `#![no_std]` Rust staticlib wrapping sanstun (sans-IO WireGuard)
+  behind a small C ABI (`src/wgtun.h`). Vendored git main in `vendor/sanstun/`
+  (crates.io 0.1.0 is std-only; pin recorded in `vendor/sanstun/SANSTUN-REV.txt`).
+  The lib has no std: the C++ side must export `wg_alloc`, `wg_free`, `wg_panic`.
+- `src/wgbase.h` — shared base: `Arena` (dtor-tracking bump allocator), `s8`,
+  `Slice`, `bufout`, utf8<->16 helpers, base64, freestanding `mem*`/`strlen`,
+  `now_ms`/`mono_ms`.
+- `src/wg.cpp` — `wg.exe`: `genkey|pubkey|selftest|run <conf>|show <name>|down <name>`.
+  `run` = TAP setup + UDP/TAP/timer/pipe threads; named pipe
+  `\\.\pipe\wgxp-<name>` serves UAPI `get=1` / `down=1`.
+- `src/wg-gui.cpp` — `wg-gui.exe`: window listing `*.conf` next to the exe,
+  Activate/Deactivate/Refresh, live status via the same pipe.
+
+## Build (host: macOS aarch64)
+
+- `cd wgtun && cargo build --release --target i686-pc-windows-gnu`
+- `make` → `wg.exe` + `wg-gui.exe` via `i686-w64-mingw32-g++`
+  (`-Os -nostdlib -static -mno-stack-arg-probe`).
+
+## Test (UTM VMs, see ../XP/AGENTS.md)
+
+- Deploy: `scp wg.exe wg-gui.exe xp:C:/wgxp/` (kill running copies first —
+  a running exe locks its file: `ssh xp 'taskkill /F /IM wg.exe'`).
+- Keep `wg run` alive across ssh sessions: launch detached —
+  `ssh xp 'cmd /c start "" /min C:\WINDOWS\system32\cmd.exe /c "C:\wgxp\wg.exe run C:\wgxp\test.conf > C:\wgxp\run.log 2>&1"'`
+  (a plain `ssh xp 'wg run &'` is killed when the session ends).
+- `wg selftest` on XP = full in-process handshake+packet through the FFI.
+- End-to-end vs Alpine (`ssh alpine`, real kernel wg on `wg0` 192.168.64.7:51820):
+  tunnel IPs 10.77.0.1 (alpine) <-> 10.77.0.2 (XP tap). `ping` on XP is BusyBox:
+  `ping -c 3 -W 3 10.77.0.1`.
+- GUI driving: `ssh xp 'C:/w64devkit/bin/winctl.exe shot "WireGuard"'`;
+  `winctl cmd "WireGuard" <id>` posts WM_COMMAND (102=Activate, 103=Deactivate,
+  104=Refresh). `winctl click`/`key` do NOT reach child controls (listbox).
+
+## Hard-won gotchas
+
+- **No stack probes** (`-mno-stack-arg-probe`): a function with a >4KB frame
+  skips the guard page on a fresh thread stack and SEGVs on entry — invisible
+  to SetUnhandledExceptionFilter. Keep big buffers in heap/arena (see
+  `pipe_conn`'s reply buffer). Audit: `objdump -d wg.exe | grep 'sub.*0x[0-9a-f]*,%esp'`.
+- **Arenas are not thread-safe**: only touch `perm` under `G.lock` or on the
+  main thread. `tlog`/`uapi_dump` already lock; pipe paths use stack/heap.
+- **TAP addressing**: the tap0901 adapter is DHCP-mode — `AddIPAddress` gets
+  reverted by the DHCP client. Arm the driver's fake DHCP server instead:
+  `TAP_IOCTL_CONFIG_DHCP_MASQ {local, mask, fake_gw, lease}` (network order)
+  after `CONFIG_TUN {local, local&mask, mask}`.
+- **XP firewall** blocks inbound ICMP echo by default — tunnel may test "dead"
+  inbound while TCP works: `netsh firewall set icmpsetting 8 enable`.
+- `RegQueryValueExW` wants `L"NetCfgInstanceId"` for the adapter GUID; device
+  path is `\\.\Global\{GUID}.tap`.

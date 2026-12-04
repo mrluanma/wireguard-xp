@@ -1,0 +1,46 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs without secrets, so it is safe for PRs from forks.
+  # `benchmarks-run.yaml` submits the image it builds to Bencher.
+  build:
+    # The binaries link against the runner's glibc, so this has to match the image's base.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Runs each benchmark once, so a broken one fails here instead of on Bencher.
+      - name: Test benches
+        run: cargo bench --benches -- --test
+      - name: Build image
+        run: |
+          set -euo pipefail
+
+          mkdir benches-image out
+          cargo bench --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["bench"]) | .executable, "benches-image/\(.target.name)"' \
+            | xargs -n 2 cp
+
+          docker build -f benches/Dockerfile -t benches benches-image
+          docker save benches | gzip > out/image.tar.gz
+      - uses: actions/upload-artifact@v7.0.0
+        with:
+          name: benches
+          path: out/
+          retention-days: 1

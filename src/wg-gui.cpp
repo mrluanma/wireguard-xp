@@ -1,0 +1,316 @@
+/* wg-gui — simple WireGuard tunnel manager for Windows XP
+ * Lists *.conf files next to the exe, activates/deactivates them via
+ * wg.exe, and shows tunnel status through the named-pipe UAPI.
+ * Freestanding: no CRT (-nostdlib), entry WinMainCRTStartup.
+ */
+#include "wgbase.h"
+
+#define ID_LIST    100
+#define ID_STATUS  101
+#define ID_UP      102
+#define ID_DOWN    103
+#define ID_REFRESH 104
+#define ID_TIMER   1
+
+static Arena  *perm, *scratch;
+static HWND    listw, statusw, mainw;
+static s8      confdir;              // directory holding the exe / conf files
+
+// --- pipe UAPI (same protocol as wg.exe) ------------------------------------
+
+static void pipe_name(s8 name, wchar_t *wname)
+{
+    lstrcpyW(wname, L"\\\\.\\pipe\\wgxp-");
+    i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)name.data, (i32)name.len,
+                                 wname + 14, 110);
+    wname[14 + nl] = 0;
+}
+
+static s8 uapi_call(Arena *a, s8 name, const char *cmd)
+{
+    wchar_t wname[128];
+    pipe_name(name, wname);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (i32 i = 0; i < 30 && h == INVALID_HANDLE_VALUE; i++) {
+        h = CreateFileW(wname, GENERIC_READ | GENERIC_WRITE, 0, 0,
+                        OPEN_EXISTING, 0, 0);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_PIPE_BUSY) break;
+            WaitNamedPipeW(wname, 2000);
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) return s8{};
+    DWORD w;
+    WriteFile(h, cmd, (DWORD)strlen(cmd), &w, 0);
+    FlushFileBuffers(h);
+    u8  *rbuf = alloc<u8>(a, 1 << 16);
+    DWORD got = 0;
+    ReadFile(h, rbuf, 1 << 16, &got, 0);
+    CloseHandle(h);
+    return s8{rbuf, (size)got};
+}
+
+static b32 tunnel_running(s8 name)
+{
+    wchar_t wname[128];
+    pipe_name(name, wname);
+    return WaitNamedPipeW(wname, 1);
+}
+
+static s8   selected_name(void);
+static void show_status(s8 name);
+
+// --- conf scanning --------------------------------------------------------------
+
+static s8 stem(s8 file)   // strip directory and extension
+{
+    size b = 0, dot = file.len;
+    for (size i = 0; i < file.len; i++) {
+        if (file.data[i] == '/' || file.data[i] == '\\') b = i + 1;
+        if (file.data[i] == '.') dot = i;
+    }
+    return dot > b ? s8{file.data + b, dot - b} : s8{file.data + b, file.len - b};
+}
+
+static void scan_confs(void)
+{
+    u8 *save = scratch->beg;
+    // remember current selection so the rescan can restore it
+    s8 sel = {};
+    i32 cur = (i32)SendMessageW(listw, LB_GETCURSEL, 0, 0);
+    if (cur != LB_ERR) {
+        wchar_t wb[128];
+        if (SendMessageW(listw, LB_GETTEXT, cur, (LPARAM)wb) != LB_ERR)
+            sel = copy(scratch, fromwide(scratch, wb, lstrlenW(wb)));
+    }
+
+    SendMessageW(listw, LB_RESETCONTENT, 0, 0);
+    s8 pat = concat(scratch, confdir, s8{"\\*.conf"});
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(towide(scratch, pat), &fd);
+    i32 pick = -1;
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            s8 file = fromwide(scratch, fd.cFileName,
+                               (size)lstrlenW(fd.cFileName));
+            s8 name = stem(file);
+            s8 label = tunnel_running(name)
+                       ? concat(scratch, name, s8{"  [up]"})
+                       : name;
+            i32 idx = (i32)SendMessageW(listw, LB_ADDSTRING, 0,
+                                        (LPARAM)towide(scratch, label));
+            if (sel.len && name == sel) pick = idx;
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    if (pick < 0 && (i32)SendMessageW(listw, LB_GETCOUNT, 0, 0) > 0) pick = 0;
+    if (pick >= 0) {
+        SendMessageW(listw, LB_SETCURSEL, pick, 0);
+        show_status(selected_name());
+    }
+    scratch->beg = save;
+}
+
+// --- status pane ---------------------------------------------------------------
+
+static void set_status(s8 text)   // convert \n -> \r\n for the edit control
+{
+    u8 *buf = alloc<u8>(scratch, text.len * 2 + 2);
+    size n = 0;
+    for (size i = 0; i < text.len; i++) {
+        if (text.data[i] == '\n') buf[n++] = '\r';
+        buf[n++] = text.data[i];
+    }
+    buf[n] = 0;
+    SetWindowTextW(statusw, towide(scratch, s8{buf, n}));
+}
+
+static s8 selected_name(void)
+{
+    i32 sel = (i32)SendMessageW(listw, LB_GETCURSEL, 0, 0);
+    if (sel == LB_ERR) return s8{};
+    wchar_t wb[128];
+    if (SendMessageW(listw, LB_GETTEXT, sel, (LPARAM)wb) == LB_ERR) return s8{};
+    s8 name = fromwide(scratch, wb, (size)lstrlenW(wb));
+    if (name.len > 6 && !memcmp(name.data + name.len - 6, "  [up]", 6))
+        name.len -= 6;
+    return name;
+}
+
+static void show_status(s8 name)
+{
+    u8 *save = scratch->beg;
+    name = copy(scratch, name);
+    s8 reply = uapi_call(scratch, name, "get=1\n\n");
+    if (!reply.data) {
+        set_status(concat(scratch, name, s8{"  (not running)"}));
+        scratch->beg = save;
+        return;
+    }
+    bufout b = {alloc<u8>(scratch, 1 << 16), 0, 1 << 16, 0};
+    print(&b, name); print(&b, "  (running)\n\n");
+    s8 cur = reply;
+    while (cur.len) {
+        size j = 0;
+        while (j < cur.len && cur.data[j] != '\n') j++;
+        s8 line = {cur.data, j};
+        cur = s8{cur.data + j + 1, cur.len - j - 1};
+        if (!line.len || line == "errno=0") continue;
+        size eq = 0;
+        while (eq < line.len && line.data[eq] != '=') eq++;
+        s8 key = {line.data, eq};
+        s8 val = {line.data + eq + 1, line.len - eq - 1};
+        if (key == "private_key") continue;
+        print(&b, "  ");
+        print(&b, key);
+        print(&b, ": ");
+        if (key == "latest_handshake") {
+            i64 t = 0;
+            parse_int(val, &t);
+            if (t > 0) {
+                print(&b, now_ms() / 1000 - t);
+                print(&b, " seconds ago");
+            } else {
+                print(&b, "never");
+            }
+        } else {
+            print(&b, val);
+        }
+        print(&b, "\n");
+    }
+    set_status(s8{b.buf, b.len});
+    scratch->beg = save;
+}
+
+// --- activate / deactivate ------------------------------------------------------
+
+static void activate(s8 name)
+{
+    u8 *save = scratch->beg;
+    name = copy(scratch, name);
+    s8 conf = concat(scratch, confdir, s8{"\\"});
+    conf = concat(scratch, conf, name);
+    conf = concat(scratch, conf, s8{".conf"});
+    bufout b = {alloc<u8>(scratch, 1 << 12), 0, 1 << 12, 0};
+    print(&b, "\"");
+    print(&b, confdir);
+    print(&b, "\\wg.exe\" run \"");
+    print(&b, conf);
+    print(&b, "\"");
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(0, towide(scratch, s8{b.buf, b.len}), 0, 0, 0,
+                        CREATE_NO_WINDOW, 0, 0, &si, &pi)) {
+        set_status(s8{"failed to start wg.exe"});
+    } else {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        Sleep(1500);
+        scan_confs();
+    }
+    scratch->beg = save;
+}
+
+static void deactivate(s8 name)
+{
+    u8 *save = scratch->beg;
+    name = copy(scratch, name);
+    uapi_call(scratch, name, "down=1\n\n");
+    Sleep(500);
+    scan_confs();
+    scratch->beg = save;
+}
+
+// --- window ---------------------------------------------------------------------
+
+static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_CREATE: {
+        listw = CreateWindowExW(0, L"LISTBOX", 0,
+                                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL
+                                | LBS_NOTIFY | LBS_HASSTRINGS,
+                                8, 8, 200, 320, w, (HMENU)ID_LIST, 0, 0);
+        statusw = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", 0,
+                                  WS_CHILD | WS_VISIBLE | ES_MULTILINE
+                                  | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                                  216, 72, 336, 256, w, (HMENU)ID_STATUS, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Activate",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        216, 8, 100, 26, w, (HMENU)ID_UP, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Deactivate",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        324, 8, 100, 26, w, (HMENU)ID_DOWN, 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Refresh",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        452, 8, 100, 26, w, (HMENU)ID_REFRESH, 0, 0);
+        HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)f, 1);
+        scan_confs();
+        SetTimer(w, ID_TIMER, 3000, 0);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_LIST:
+            if (HIWORD(wp) == LBN_SELCHANGE) show_status(selected_name());
+            return 0;
+        case ID_UP:      activate(selected_name());   return 0;
+        case ID_DOWN:    deactivate(selected_name()); return 0;
+        case ID_REFRESH: scan_confs();                return 0;
+        }
+        return 0;
+    case WM_TIMER:
+        if (wp == ID_TIMER) {
+            s8 name = selected_name();
+            if (name.data) show_status(name);
+        }
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
+extern "C" void WinMainCRTStartup(void)
+{
+    void *mem = VirtualAlloc(0, 16 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Arena a0{(u8 *)mem, 16 << 20};
+    perm = &a0;
+    void *smem = VirtualAlloc(0, 4 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Arena s0{(u8 *)smem, 4 << 20};
+    scratch = &s0;
+
+    // confdir = directory containing this exe
+    wchar_t mod[MAX_PATH];
+    i32 ml = GetModuleFileNameW(0, mod, MAX_PATH);
+    i32 last = 0;
+    for (i32 i = 0; i < ml; i++)
+        if (mod[i] == L'\\' || mod[i] == L'/') last = i;
+    confdir = fromwide(perm, mod, (size)last);
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleW(0);
+    wc.hCursor = LoadCursorW(0, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wc.lpszClassName = L"wg-gui";
+    if (!RegisterClassW(&wc)) ExitProcess(1);
+    mainw = CreateWindowExW(0, L"wg-gui", L"WireGuard for XP",
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
+                            | WS_MINIMIZEBOX,
+                            CW_USEDEFAULT, CW_USEDEFAULT, 580, 390,
+                            0, 0, wc.hInstance, 0);
+    ShowWindow(mainw, SW_SHOW);
+    MSG msg;
+    while (GetMessageW(&msg, 0, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    ExitProcess(0);
+}
