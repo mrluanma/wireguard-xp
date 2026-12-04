@@ -59,6 +59,7 @@ static b32 tunnel_running(s8 name)
 
 static s8   selected_name(void);
 static void show_status(s8 name);
+static s8   slurp(Arena *a, const wchar_t *path);
 
 // --- conf scanning --------------------------------------------------------------
 
@@ -123,6 +124,41 @@ static void set_status(s8 text)   // convert \n -> \r\n for the edit control
     }
     buf[n] = 0;
     SetWindowTextW(statusw, towide(scratch, s8{buf, n}));
+}
+
+// open the selected conf in Notepad; convert bare-LF files to CRLF first so
+// Notepad (which can't render Unix line endings) shows them correctly
+static void open_conf(s8 name)
+{
+    if (!name.len) return;
+    u8 *save = scratch->beg;
+    s8 path = concat(scratch, confdir, s8{"\\"});
+    path = concat(scratch, path, name);
+    path = concat(scratch, path, s8{".conf"});
+    wchar_t *wpath = towide(scratch, path);
+    s8 text = slurp(scratch, wpath);
+    if (text.data) {
+        b32 bare = 0;
+        for (size i = 0; i < text.len; i++)
+            if (text.data[i] == '\n' && (!i || text.data[i - 1] != '\r')) { bare = 1; break; }
+        if (bare) {
+            bufout b = {alloc<u8>(scratch, text.len * 2 + 16), 0, text.len * 2 + 16, 0};
+            for (size i = 0; i < text.len; i++) {
+                if (text.data[i] == '\n' && (!i || text.data[i - 1] != '\r'))
+                    print(&b, "\r");
+                print(&b, s8{text.data + i, 1});
+            }
+            HANDLE f = CreateFileW(wpath, GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, 0);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD w;
+                WriteFile(f, b.buf, (DWORD)b.len, &w, 0);
+                CloseHandle(f);
+            }
+        }
+    }
+    ShellExecuteW(0, L"open", L"notepad.exe", wpath, 0, SW_SHOW);
+    scratch->beg = save;
 }
 
 static s8 selected_name(void)
@@ -258,6 +294,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         switch (LOWORD(wp)) {
         case ID_LIST:
             if (HIWORD(wp) == LBN_SELCHANGE) show_status(selected_name());
+            else if (HIWORD(wp) == LBN_DBLCLK) open_conf(selected_name());
             return 0;
         case ID_UP:      activate(selected_name());   return 0;
         case ID_DOWN:    deactivate(selected_name()); return 0;
