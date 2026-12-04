@@ -318,6 +318,8 @@ struct Tun {
     i32        npeers;
     HANDLE     tap;
     SOCKET     udp;
+    u8         udp_conn;          // udp socket connected to conn_ep
+    sockaddr_in conn_ep;
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
     HANDLE     quit;              // event: set to stop
@@ -390,16 +392,34 @@ static struct {
     u8   data[UQ][1600];
 } uq;
 
+// pending packets collected under G.lock and flushed after it is released,
+// so a full ring applies backpressure to the producer thread instead of
+// either deadlocking the crypto path or dropping packets in software
+enum { MAXPEND = 8 };
+typedef struct { sockaddr_in dst; u32 len; u8 tap; u8 data[2048]; } PendPkt;
+typedef struct { PendPkt p[MAXPEND]; i32 n; } PendQ;
+static void pend_put(PendQ *q, const sockaddr_in *to, const u8 *d, u32 n, u8 tap);
+static void pend_flush(PendQ *q);
+
+static CRITICAL_SECTION qlock;   // serializes udpq producers (G.lock not held)
+
 static void udpq_push(const sockaddr_in *to, const u8 *d, u32 n)
 {
+    EnterCriticalSection(&qlock);
     u32 t = uq.tail;
-    // drop on full: callers hold G.lock, so waiting for drain can deadlock
-    if (t - uq.head >= UQ) { prof_count[13]++; return; }
+    while (t - uq.head >= UQ) {
+        if (WaitForSingleObject(uq.room, 250) == WAIT_TIMEOUT) {
+            prof_count[13]++;               // writer stalled: drop
+            LeaveCriticalSection(&qlock);
+            return;
+        }
+    }
     uq.dst[t % UQ] = *to;
     memcpy(uq.data[t % UQ], d, n);
     uq.len[t % UQ] = n;
     uq.tail = t + 1;
     if (t - uq.head == 0) SetEvent(uq.have);
+    LeaveCriticalSection(&qlock);
 }
 
 static DWORD WINAPI udpw_thread(void *)
@@ -414,8 +434,9 @@ static DWORD WINAPI udpw_thread(void *)
         }
         u32 i = h % UQ;
         u64 t0 = rdtsc();
-        sendto(G.udp, (const char *)uq.data[i], uq.len[i], 0,
-               (sockaddr *)&uq.dst[i], sizeof(uq.dst[i]));
+        if (G.udp_conn) send(G.udp, (const char *)uq.data[i], uq.len[i], 0);
+        else sendto(G.udp, (const char *)uq.data[i], uq.len[i], 0,
+                    (sockaddr *)&uq.dst[i], sizeof(uq.dst[i]));
         prof_cycles[10] += rdtsc() - t0;
         prof_count[10]++;
         if (uq.tail - h >= UQ) SetEvent(uq.room);   // queue was full
@@ -424,19 +445,20 @@ static DWORD WINAPI udpw_thread(void *)
     return 0;
 }
 
-static void udp_send(Peer *p, const sockaddr_in *to, const u8 *data, i32 len)
+static void udp_send(Peer *p, const sockaddr_in *to, const u8 *data, i32 len,
+                     PendQ *pq)
 {
-    if (len <= (i32)sizeof(uq.data[0])) udpq_push(to, data, (u32)len);
+    if (len <= (i32)sizeof(uq.data[0])) pend_put(pq, to, data, (u32)len, 0);
     p->tx += len;
 }
 
-static void drain_events(Peer *p)
+static void drain_events(Peer *p, PendQ *pq)
 {
     for (;;) {
         WgtOut o = {};
         if (wgt_poll_event(G.iface, (u32)p->tid, &o) || !o.kind) break;
         if ((o.kind == 1 || o.kind == 2) && p->ep.sin_addr.s_addr) {
-            udp_send(p, &p->ep, o.data, o.data_len);
+            udp_send(p, &p->ep, o.data, o.data_len, pq);
         }
         if (o.kind == 3) {
             p->up = true;
@@ -451,7 +473,7 @@ static void drain_events(Peer *p)
             WgtOut kick = {};
             wgt_initiate(G.iface, (u32)p->tid, now_ms(), &kick);
             if (kick.kind == 1 && p->ep.sin_addr.s_addr)
-                udp_send(p, &p->ep, kick.data, kick.data_len);
+                udp_send(p, &p->ep, kick.data, kick.data_len, pq);
             if (kick.data) wgt_buf_free(kick.data, kick.data_len);
         }
         if (o.data) wgt_buf_free(o.data, o.data_len);
@@ -468,15 +490,38 @@ static struct {
     u8   data[TQ][2048];
 } tq;
 
+// single producer (udp_thread): no lock needed here
 static void tapq_push(const u8 *d, u32 n)
 {
     u32 t = tq.tail;
-    // drop on full: callers hold G.lock, so waiting for drain can deadlock
-    if (t - tq.head >= TQ) { prof_count[12]++; return; }
+    while (t - tq.head >= TQ) {
+        if (WaitForSingleObject(tq.room, 250) == WAIT_TIMEOUT) {
+            prof_count[12]++;               // writer stalled: drop
+            return;
+        }
+    }
     memcpy(tq.data[t % TQ], d, n);
     tq.len[t % TQ] = n;
     tq.tail = t + 1;
     if (t - tq.head == 0) SetEvent(tq.have);
+}
+
+static void pend_put(PendQ *q, const sockaddr_in *to, const u8 *d, u32 n, u8 tap)
+{
+    if (q->n == MAXPEND || n > sizeof(q->p[0].data)) { prof_count[14]++; return; }
+    PendPkt *p = q->p + q->n++;
+    p->tap = tap;
+    if (to) p->dst = *to;
+    p->len = n;
+    memcpy(p->data, d, n);
+}
+
+static void pend_flush(PendQ *q)
+{
+    for (i32 i = 0; i < q->n; i++)
+        if (q->p[i].tap) tapq_push(q->p[i].data, q->p[i].len);
+        else udpq_push(&q->p[i].dst, q->p[i].data, q->p[i].len);
+    q->n = 0;
 }
 
 static DWORD WINAPI tapw_thread(void *)
@@ -505,9 +550,26 @@ static DWORD WINAPI tapw_thread(void *)
     return 0;
 }
 
+// connect() on the UDP socket caches the route so sends skip per-datagram
+// destination lookup; only valid with a single peer (inbound gets filtered
+// to the connected endpoint)
+static void udp_connect(Peer *p)
+{
+    if (G.npeers != 1 || !p->ep.sin_addr.s_addr) return;
+    if (!G.udp_conn
+        || G.conn_ep.sin_addr.s_addr != p->ep.sin_addr.s_addr
+        || G.conn_ep.sin_port != p->ep.sin_port) {
+        if (!connect(G.udp, (sockaddr *)&p->ep, sizeof(p->ep))) {
+            G.conn_ep = p->ep;
+            G.udp_conn = 1;
+        }
+    }
+}
+
 // UDP reader: datagram -> sanstun -> action
 static DWORD WINAPI udp_thread(void *)
 {
+    static PendQ pend;
     u8 buf[2048];
     sockaddr_in from;
     for (;;) {
@@ -528,7 +590,7 @@ static DWORD WINAPI udp_thread(void *)
         prof_cycles[2] += rdtsc() - t0;
         t0 = rdtsc();
         if (!rc && r.kind == 5) {
-            udpq_push(&from, r.data, (u32)r.data_len);
+            pend_put(&pend, &from, r.data, (u32)r.data_len, 0);
         } else if (!rc && r.kind >= 1 && r.kind <= 4) {
             Peer *p = r.kind == 1 ? peer_by_pub(r.peer_key) : peer_by_tid(r.tunnel);
             if (!p) {
@@ -541,12 +603,13 @@ static DWORD WINAPI udp_thread(void *)
                     if (p->ep.sin_addr.s_addr != from.sin_addr.s_addr
                         || p->ep.sin_port != from.sin_port) {
                         p->ep = from;
+                        udp_connect(p);
                     }
                     p->rx += n;
-                    if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
+                    if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len, &pend);
                     else if (o.kind == 2) {
                         // decrypted IP packet (zero-padded): hand to tap writer
-                        tapq_push(o.data, (u32)o.data_len);
+                        pend_put(&pend, 0, o.data, (u32)o.data_len, 1);
                     }
                 }
                 if (o.data) wgt_buf_free(o.data, o.data_len);
@@ -555,9 +618,10 @@ static DWORD WINAPI udp_thread(void *)
         if (r.data) wgt_buf_free(r.data, r.data_len);
         prof_cycles[3] += rdtsc() - t0;
         t0 = rdtsc();
-        for (i32 i = 0; i < G.npeers; i++) drain_events(G.peers + i);
+        for (i32 i = 0; i < G.npeers; i++) drain_events(G.peers + i, &pend);
         prof_cycles[4] += rdtsc() - t0;
         LeaveCriticalSection(&G.lock);
+        pend_flush(&pend);
     }
     return 0;
 }
@@ -569,6 +633,7 @@ static DWORD WINAPI udp_thread(void *)
 enum { NRD = 8 };
 static DWORD WINAPI tap_thread(void *)
 {
+    static PendQ pend;
     static u8 bufs[NRD][2048];
     static OVERLAPPED ovs[NRD];
     static HANDLE evs[NRD];
@@ -603,11 +668,13 @@ static DWORD WINAPI tap_thread(void *)
                                          bufs[k], (i32)n, &o);
                 prof_cycles[7] += rdtsc() - t0;
                 t0 = rdtsc();
-                if (!rc && o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
+                if (!rc && o.kind == 1)
+                    udp_send(p, &p->ep, o.data, o.data_len, &pend);
                 if (o.data) wgt_buf_free(o.data, o.data_len);
             }
             prof_cycles[8] += rdtsc() - t0;
             LeaveCriticalSection(&G.lock);
+            pend_flush(&pend);
         }
         t0 = rdtsc();
         if (!ReadFile(G.tap, bufs[k], sizeof(bufs[k]), 0, &ovs[k])
@@ -622,6 +689,7 @@ static DWORD WINAPI tap_thread(void *)
 // timers: drive handshake retries, rekey, keepalive
 static DWORD WINAPI timer_thread(void *)
 {
+    static PendQ pend;
     for (;;) {
         if (WaitForSingleObject(G.quit, 100) == WAIT_OBJECT_0) return 0;
         EnterCriticalSection(&G.lock);
@@ -632,9 +700,10 @@ static DWORD WINAPI timer_thread(void *)
             if (dl >= 0 && dl <= now) {
                 wgt_handle_timeout(G.iface, (u32)p->tid, now);
             }
-            drain_events(p);
+            drain_events(p, &pend);
         }
         LeaveCriticalSection(&G.lock);
+        pend_flush(&pend);
     }
     return 0;
 }
@@ -687,7 +756,7 @@ static void uapi_dump(bufout *b)
     print(b, "tsc_per_ms=");
     print(b, (i64)G.tsc_per_ms);
     print(b, "\n");
-    for (i32 i = 0; i < 14; i++) {
+    for (i32 i = 0; i < 15; i++) {
         print(b, "prof_");
         print(b, (i64)i);
         print(b, "=");
@@ -836,6 +905,7 @@ static i32 cmd_run(Conf *c)
 
     memset(&G, 0, sizeof(G));
     InitializeCriticalSection(&G.lock);
+    InitializeCriticalSection(&qlock);
     G.quit = CreateEventW(0, TRUE, FALSE, 0);
     G.conf = c;
 
@@ -937,20 +1007,25 @@ static i32 cmd_run(Conf *c)
                                 p->keepalive, now_ms());
         if (p->tid <= 0) die("wgt_tunnel_new failed\n");
     }
-    // kick off handshakes toward configured endpoints
-    for (i32 i = 0; i < G.npeers; i++) {
-        Peer *p = G.peers + i;
-        if (!p->ep.sin_addr.s_addr) continue;
-        WgtOut o = {};
-        wgt_initiate(G.iface, (u32)p->tid, now_ms(), &o);
-        if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len);
-        if (o.data) wgt_buf_free(o.data, o.data_len);
-    }
-
     tq.have = CreateEventW(0, FALSE, FALSE, 0);
     tq.room = CreateEventW(0, FALSE, FALSE, 0);
     uq.have = CreateEventW(0, FALSE, FALSE, 0);
     uq.room = CreateEventW(0, FALSE, FALSE, 0);
+
+    // kick off handshakes toward configured endpoints
+    {
+        static PendQ pend;
+        for (i32 i = 0; i < G.npeers; i++) {
+            Peer *p = G.peers + i;
+            if (!p->ep.sin_addr.s_addr) continue;
+            udp_connect(p);
+            WgtOut o = {};
+            wgt_initiate(G.iface, (u32)p->tid, now_ms(), &o);
+            if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len, &pend);
+            if (o.data) wgt_buf_free(o.data, o.data_len);
+        }
+        pend_flush(&pend);
+    }
 
     {   // calibrate rdtsc (cycles per millisecond)
         u64 a = rdtsc();
