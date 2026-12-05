@@ -330,6 +330,7 @@ struct Tun {
     sockaddr_in conn_ep;
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
+    u32        esc_gw, esc_if;    // pre-tunnel default route (endpoint escape)
     s8         guid;              // adapter NetCfgInstanceId
     HANDLE     quit;              // event: set to stop
     u64        tsc_per_ms;        // calibrated rdtsc rate
@@ -912,34 +913,92 @@ static u32 adapter_ready(s8 guid)
     return 0;
 }
 
+// forward rows for one allowed cidr; a /0 expands into the two /1 halves
+// so a /32 endpoint exception still outranks it
+static i32 cidr_rows(const Cidr *cd, MIB_IPFORWARDROW *rows, u32 nexthop, u32 ifidx)
+{
+    i32 n = (!cd->ip && !cd->mask) ? 2 : 1;
+    for (i32 i = 0; i < n; i++) {
+        MIB_IPFORWARDROW *r = rows + i;
+        memset(r, 0, sizeof(*r));
+        r->dwForwardDest = htonl(n == 2 ? i * 0x80000000u : cd->ip);
+        r->dwForwardMask = htonl(n == 2 ? 0x80000000u : cd->mask);
+        r->dwForwardNextHop = nexthop;
+        r->dwForwardIfIndex = ifidx;
+        r->dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
+        r->dwForwardProto = MIB_IPPROTO_NETMGMT;
+        r->dwForwardMetric1 = 1;
+    }
+    return n;
+}
+
+// remember the pre-tunnel default route; endpoints get a /32 exception so
+// the tunnel's own UDP never routes back into itself
+static void find_escape()
+{
+    if (G.esc_gw) return;
+    DWORD len = sizeof(DWORD) + 512 * sizeof(MIB_IPFORWARDROW);
+    MIB_IPFORWARDTABLE *tab =
+        (MIB_IPFORWARDTABLE *)alloc<MIB_IPFORWARDROW>(perm, 514);
+    if (GetIpForwardTable(tab, &len, FALSE)) return;
+    DWORD best = ~0u;
+    for (DWORD i = 0; i < tab->dwNumEntries; i++) {
+        MIB_IPFORWARDROW *r = tab->table + i;
+        if (r->dwForwardDest || !r->dwForwardNextHop) continue;
+        if (r->dwForwardMetric1 < best) {
+            best = r->dwForwardMetric1;
+            G.esc_gw = r->dwForwardNextHop;
+            G.esc_if = r->dwForwardIfIndex;
+        }
+    }
+}
+
+static void escape_row(const sockaddr_in *ep, MIB_IPFORWARDROW *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->dwForwardDest = ep->sin_addr.s_addr;   // already network order
+    r->dwForwardMask = 0xffffffffu;
+    r->dwForwardNextHop = G.esc_gw;
+    r->dwForwardIfIndex = G.esc_if;
+    r->dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
+    r->dwForwardProto = MIB_IPPROTO_NETMGMT;
+    r->dwForwardMetric1 = 1;
+}
+
 // install a route per allowed cidr via the link's remote end, retrying
-// until the adapter is ready; gives up after ~60s
+// until the adapter is ready; then keeps the endpoint escape fresh at 1Hz
+// so roaming peers stay reachable
 static DWORD WINAPI route_thread(void *)
 {
-    for (i32 t = 0; t < 240; t++) {
-        if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
+    find_escape();
+    i32 tries = 0, done = 0;
+    for (;;) {
+        if (WaitForSingleObject(G.quit, done ? 1000 : 250) == WAIT_OBJECT_0)
+            return 0;
         u32 idx = adapter_ready(G.guid);
         if (!idx) continue;
         G.if_index = idx;
         i32 allok = 1;
-        for (i32 i = 0; i < G.conf->npeers; i++)
-            for (i32 k = 0; k < G.conf->peers[i].ncidrs; k++) {
-                Cidr *cd = G.conf->peers[i].cidrs + k;
-                MIB_IPFORWARDROW r = {};
-                r.dwForwardDest = htonl(cd->ip);
-                r.dwForwardMask = htonl(cd->mask);
-                r.dwForwardNextHop = htonl(G.tun_remote);
-                r.dwForwardIfIndex = idx;
-                r.dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
-                r.dwForwardProto = MIB_IPPROTO_NETMGMT;
-                r.dwForwardMetric1 = 1;
+        for (i32 i = 0; i < G.conf->npeers; i++) {
+            Peer *p = G.peers + i;
+            if (p->ep.sin_addr.s_addr && G.esc_gw) {
+                MIB_IPFORWARDROW r;
+                escape_row(&p->ep, &r);
                 DWORD gle = CreateIpForwardEntry(&r);
                 if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) allok = 0;
             }
-        if (allok) return 0;
+            for (i32 k = 0; k < p->ncidrs; k++) {
+                MIB_IPFORWARDROW rows[2];
+                i32 n = cidr_rows(p->cidrs + k, rows, htonl(G.tun_remote), idx);
+                for (i32 j = 0; j < n; j++) {
+                    DWORD gle = CreateIpForwardEntry(rows + j);
+                    if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) allok = 0;
+                }
+            }
+        }
+        if (allok) done = 1;
+        else if (++tries > 240) { tlog("route add timed out\n"); return 0; }
     }
-    tlog("route add timed out\n");
-    return 0;
 }
 
 static i32 cmd_run(Conf *c)
@@ -1078,16 +1137,20 @@ static i32 cmd_run(Conf *c)
     if (t6) TerminateThread(t6, 0);
     // remove routes
     if (G.if_index) {
-        for (i32 i = 0; i < c->npeers; i++)
-            for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
-                Cidr *cd = c->peers[i].cidrs + k;
-                MIB_IPFORWARDROW r = {};
-                r.dwForwardDest = htonl(cd->ip);
-                r.dwForwardMask = htonl(cd->mask);
-                r.dwForwardNextHop = htonl(remote);
-                r.dwForwardIfIndex = G.if_index;
+        for (i32 i = 0; i < c->npeers; i++) {
+            if (G.peers[i].ep.sin_addr.s_addr && G.esc_gw) {
+                MIB_IPFORWARDROW r;
+                escape_row(&G.peers[i].ep, &r);
                 DeleteIpForwardEntry(&r);
             }
+            for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
+                MIB_IPFORWARDROW rows[2];
+                i32 n = cidr_rows(c->peers[i].cidrs + k, rows,
+                                  htonl(remote), G.if_index);
+                for (i32 j = 0; j < n; j++)
+                    DeleteIpForwardEntry(rows + j);
+            }
+        }
     }
     return 0;
 }
