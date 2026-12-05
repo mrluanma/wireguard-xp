@@ -308,6 +308,109 @@ static b32 tap_ioctl(HANDLE tap, DWORD code, void *in, DWORD inlen, void *outb, 
 }
 
 // ---------------------------------------------------------------------------
+// wintun backend (Vista+): wintun.dll carries the signed driver and installs
+// it on WintunCreateAdapter; the DLL and the Vista-only iphlpapi calls are
+// resolved at runtime so the same exe still runs on XP
+
+typedef void *WTA;  // WINTUN_ADAPTER_HANDLE
+typedef void *WTS;  // WINTUN_SESSION_HANDLE
+static struct {
+    WTA    (WINAPI *create)(const wchar_t *, const wchar_t *, const GUID *);
+    WTA    (WINAPI *open)(const wchar_t *);
+    BOOL   (WINAPI *close)(WTA);
+    WTS    (WINAPI *start)(WTA, DWORD);
+    void   (WINAPI *end)(WTS);
+    HANDLE (WINAPI *wait_ev)(WTS);
+    u8    *(WINAPI *recv)(WTS, DWORD *);
+    void   (WINAPI *recv_done)(WTS, const u8 *);
+    u8    *(WINAPI *send_alloc)(WTS, DWORD);
+    void   (WINAPI *send)(WTS, const u8 *);
+    void   (WINAPI *luid)(WTA, u64 *);
+    DWORD  (WINAPI *luid_to_index)(const u64 *, DWORD *);
+    void   (WINAPI *init_unicast)(void *);
+    DWORD  (WINAPI *create_unicast)(const void *);
+    void   (WINAPI *init_fwd2)(void *);
+    DWORD  (WINAPI *create_fwd2)(const void *);
+    DWORD  (WINAPI *delete_fwd2)(const void *);
+} wt;
+
+// C++ forbids casting FARPROC to a function pointer; memcpy dodges it
+static b32 loadproc(HMODULE m, const char *n, void *out)
+{
+    FARPROC f = GetProcAddress(m, n);
+    if (!f) return 0;
+    memcpy(out, &f, sizeof(f));
+    return 1;
+}
+
+static b32 wintun_load()
+{
+    HMODULE dll = LoadLibraryW(L"wintun.dll");
+    if (!dll) return 0;
+    const char *names[] = {
+        "WintunCreateAdapter", "WintunOpenAdapter", "WintunCloseAdapter",
+        "WintunStartSession", "WintunEndSession", "WintunGetReadWaitEvent",
+        "WintunReceivePacket", "WintunReleaseReceivePacket",
+        "WintunAllocateSendPacket", "WintunSendPacket", "WintunGetAdapterLUID",
+    };
+    void **pp = (void **)&wt;
+    for (size i = 0; i < countof(names); i++) {
+        FARPROC f = GetProcAddress(dll, names[i]);
+        if (!f) return 0;
+        memcpy(pp + i, &f, sizeof(f));
+    }
+    HMODULE ip = GetModuleHandleW(L"iphlpapi.dll");
+    return ip
+        && loadproc(ip, "ConvertInterfaceLuidToIndex", &wt.luid_to_index)
+        && loadproc(ip, "InitializeUnicastIpAddressEntry", &wt.init_unicast)
+        && loadproc(ip, "CreateUnicastIpAddressEntry", &wt.create_unicast)
+        && loadproc(ip, "InitializeIpForwardEntry", &wt.init_fwd2)
+        && loadproc(ip, "CreateIpForwardEntry2", &wt.create_fwd2)
+        && loadproc(ip, "DeleteIpForwardEntry2", &wt.delete_fwd2);
+}
+
+// hand-packed MIB_IPFORWARD_ROW2 (104 bytes): the v1 route API rejects
+// on-link rows on wintun NICs with ERROR_BAD_ARGUMENTS, the Vista+ v2
+// API takes an explicit interface LUID and a zero (on-link) nexthop
+static i32 cidr_rows2(const Cidr *cd, u8 (*rows)[112], u64 luid, u32 ifidx)
+{
+    i32 n = (!cd->ip && !cd->mask) ? 2 : 1;
+    for (i32 i = 0; i < n; i++) {
+        u8 *r = rows[i];
+        wt.init_fwd2(r);                              // zero + defaults
+        *(u64 *)(r + 0)  = luid;                      // InterfaceLuid
+        *(u32 *)(r + 8)  = ifidx;                     // InterfaceIndex
+        u32 plen = 0;
+        for (u32 m = cd->mask; m & 0x80000000; m <<= 1) plen++;
+        *(u16 *)(r + 12) = AF_INET;                   // DestinationPrefix v4
+        *(u32 *)(r + 16) = htonl(n == 2 ? i * 0x80000000u : cd->ip);
+        r[40]            = (u8)(n == 2 ? 1 : plen);   // PrefixLength
+        *(u16 *)(r + 44) = AF_INET;                   // NextHop 0.0.0.0 = on-link
+        *(u32 *)(r + 88) = 3;                         // Protocol = NETMGMT
+        r[94] = r[95] = 1;                            // Publish, Immortal
+    }
+    return n;
+}
+
+// assign the conf Address to the adapter: pokes a hand-packed
+// MIB_UNICASTIPADDRESS_ROW (80 bytes) by offset because i686-gcc's u64
+// alignment does not match the MSVC layout the API expects
+static b32 wintun_set_addr(u64 luid, u32 ifidx, u32 ip, u32 mask)
+{
+    u32 plen = 0;
+    for (u32 m = mask; m & 0x80000000; m <<= 1) plen++;
+    u8 row[80];
+    wt.init_unicast(row);                    // zero + defaults
+    *(u16 *)(row + 0)  = AF_INET;            // Address.Ipv4.sin_family
+    *(u32 *)(row + 4)  = htonl(ip);          // Address.Ipv4.sin_addr
+    *(u64 *)(row + 32) = luid;               // InterfaceLuid
+    *(u32 *)(row + 40) = ifidx;              // InterfaceIndex
+    row[60]            = (u8)plen;           // OnLinkPrefixLength
+    *(u32 *)(row + 64) = 4;                  // DadState = IpDadStatePreferred
+    return !wt.create_unicast(row);
+}
+
+// ---------------------------------------------------------------------------
 // tunnel runtime
 
 struct Peer : PeerCfg {
@@ -325,6 +428,9 @@ struct Tun {
     Peer      *peers;
     i32        npeers;
     HANDLE     tap;
+    WTA        wt_ad = 0;
+    WTS        wt_sess = 0;
+    u64        wt_luid = 0;
     SOCKET     udp;
     u8         udp_conn;          // udp socket connected to conn_ep
     sockaddr_in conn_ep;
@@ -340,6 +446,20 @@ struct Tun {
 };
 
 static Tun G;
+
+static void tlog(s8 msg);
+
+static void tlog_err(const char *what, DWORD gle)
+{
+    u8 mem[96];
+    bufout b = {};
+    b.buf = mem;
+    b.cap = sizeof(mem);
+    print(&b, what);
+    print(&b, " err=");
+    print(&b, (i64)gle);
+    tlog(s8{b.buf, b.len});
+}
 
 static void tlog(s8 msg)
 {
@@ -549,7 +669,13 @@ static DWORD WINAPI tapw_thread(void *)
         u32 i = h % TQ;
         DWORD w = 0;
         u64 t0 = rdtsc();
-        if (!WriteFile(G.tap, tq.data[i], tq.len[i], &w, &ov)
+        if (G.wt_sess) {
+            u8 *p = wt.send_alloc(G.wt_sess, tq.len[i]);
+            if (p) {
+                memcpy(p, tq.data[i], tq.len[i]);
+                wt.send(G.wt_sess, p);
+            }
+        } else if (!WriteFile(G.tap, tq.data[i], tq.len[i], &w, &ov)
             && GetLastError() == ERROR_IO_PENDING)
             GetOverlappedResult(G.tap, &ov, &w, TRUE);
         prof_cycles[11] += rdtsc() - t0;
@@ -558,6 +684,33 @@ static DWORD WINAPI tapw_thread(void *)
         tq.head = h + 1;
     }
     return 0;
+}
+
+// one IPv4 packet off the tunnel device -> encrypt -> UDP (shared by the
+// tap and wintun readers)
+static void ingest_ip(const u8 *buf, u32 n, PendQ *pend)
+{
+    if (n < 20 || (buf[0] >> 4) != 4) return;
+    prof_count[5]++;
+    u32 dst = ntohl(*(const u32 *)(buf + 16));
+    u64 t0 = rdtsc();
+    EnterCriticalSection(&G.lock);
+    prof_cycles[6] += rdtsc() - t0;
+    t0 = rdtsc();
+    Peer *p = peer_for_dst(dst);
+    if (p && p->ep.sin_addr.s_addr) {
+        WgtOut o = {};
+        i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(),
+                                 buf, (i32)n, &o);
+        prof_cycles[7] += rdtsc() - t0;
+        t0 = rdtsc();
+        if (!rc && o.kind == 1)
+            udp_send(p, &p->ep, o.data, o.data_len, pend);
+        if (o.data) wgt_buf_free(o.data, o.data_len);
+    }
+    prof_cycles[8] += rdtsc() - t0;
+    LeaveCriticalSection(&G.lock);
+    pend_flush(pend);
 }
 
 // connect() on the UDP socket caches the route so sends skip per-datagram
@@ -664,28 +817,7 @@ static DWORD WINAPI tap_thread(void *)
         k -= WAIT_OBJECT_0;
         DWORD n = 0;
         if (!GetOverlappedResult(G.tap, &ovs[k], &n, FALSE)) continue;
-        if (n >= 20 && (bufs[k][0] >> 4) == 4) {
-            prof_count[5]++;
-            u32 dst = ntohl(*(u32 *)(bufs[k] + 16));
-            t0 = rdtsc();
-            EnterCriticalSection(&G.lock);
-            prof_cycles[6] += rdtsc() - t0;
-            t0 = rdtsc();
-            Peer *p = peer_for_dst(dst);
-            if (p && p->ep.sin_addr.s_addr) {
-                WgtOut o = {};
-                i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(),
-                                         bufs[k], (i32)n, &o);
-                prof_cycles[7] += rdtsc() - t0;
-                t0 = rdtsc();
-                if (!rc && o.kind == 1)
-                    udp_send(p, &p->ep, o.data, o.data_len, &pend);
-                if (o.data) wgt_buf_free(o.data, o.data_len);
-            }
-            prof_cycles[8] += rdtsc() - t0;
-            LeaveCriticalSection(&G.lock);
-            pend_flush(&pend);
-        }
+        ingest_ip(bufs[k], n, &pend);
         t0 = rdtsc();
         if (!ReadFile(G.tap, bufs[k], sizeof(bufs[k]), 0, &ovs[k])
             && GetLastError() != ERROR_IO_PENDING) {
@@ -693,6 +825,24 @@ static DWORD WINAPI tap_thread(void *)
             return 0;
         }
         prof_cycles[9] += rdtsc() - t0;
+    }
+}
+
+// wintun reader: drain the session ring after its wait event fires
+static DWORD WINAPI wintun_thread(void *)
+{
+    static PendQ pend;
+    HANDLE evs[2] = { wt.wait_ev(G.wt_sess), G.quit };
+    for (;;) {
+        if (WaitForMultipleObjects(2, evs, FALSE, INFINITE) != WAIT_OBJECT_0)
+            return 0;
+        for (;;) {
+            DWORD n = 0;
+            u8 *pkt = wt.recv(G.wt_sess, &n);
+            if (!pkt) break;
+            ingest_ip(pkt, n, &pend);
+            wt.recv_done(G.wt_sess, pkt);
+        }
     }
 }
 
@@ -896,11 +1046,25 @@ static void set_dns(s8 guid, s8 dns)
     }
 }
 
+// NetCfgInstanceId of the adapter with this ifindex (wintun path — the
+// tap path enumerates the class key by ComponentId instead)
+static s8 nic_guid_by_index(Arena *a, u32 want)
+{
+    static IP_ADAPTER_INFO info[32];   // >4KB frames fault without stack probes
+    DWORD len = sizeof(info);
+    if (GetAdaptersInfo(info, &len)) return s8{};
+    for (IP_ADAPTER_INFO *it = info; it; it = it->Next)
+        if (it->Index == want)
+            return copy(a, s8{(u8 *)it->AdapterName,
+                              (size)strlen(it->AdapterName)});
+    return s8{};
+}
+
 // adapter's DHCP_MASQ address arrives asynchronously; routes via the link's
 // remote end can only be installed once the interface holds a real address
 static u32 adapter_ready(s8 guid)
 {
-    IP_ADAPTER_INFO info[32];
+    static IP_ADAPTER_INFO info[32];   // >4KB frames fault without stack probes
     DWORD len = sizeof(info);
     if (GetAdaptersInfo(info, &len)) return 0;
     for (IP_ADAPTER_INFO *it = info; it && (u8 *)it < (u8 *)info + len; it = it->Next) {
@@ -925,7 +1089,9 @@ static i32 cidr_rows(const Cidr *cd, MIB_IPFORWARDROW *rows, u32 nexthop, u32 if
         r->dwForwardMask = htonl(n == 2 ? 0x80000000u : cd->mask);
         r->dwForwardNextHop = nexthop;
         r->dwForwardIfIndex = ifidx;
-        r->dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
+        // zero nexthop = on-link (wintun); Vista+ rejects INDIRECT with it
+        r->dwForwardType = nexthop ? MIB_IPROUTE_TYPE_INDIRECT
+                                 : MIB_IPROUTE_TYPE_DIRECT;
         r->dwForwardProto = MIB_IPPROTO_NETMGMT;
         r->dwForwardMetric1 = 1;
     }
@@ -979,18 +1145,37 @@ static DWORD WINAPI route_thread(void *)
         i32 allok = 1;
         for (i32 i = 0; i < G.conf->npeers; i++) {
             Peer *p = G.peers + i;
-            if (p->ep.sin_addr.s_addr && G.esc_gw) {
+            u32 eph = ntohl(p->ep.sin_addr.s_addr);
+            if (eph && (eph >> 24) != 127 && G.esc_gw) {   // no /32 for loopback
                 MIB_IPFORWARDROW r;
                 escape_row(&p->ep, &r);
                 DWORD gle = CreateIpForwardEntry(&r);
-                if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) allok = 0;
+                if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                    allok = 0;
+                    if (tries == 0) tlog_err("escape route failed", gle);
+                }
             }
             for (i32 k = 0; k < p->ncidrs; k++) {
-                MIB_IPFORWARDROW rows[2];
-                i32 n = cidr_rows(p->cidrs + k, rows, htonl(G.tun_remote), idx);
-                for (i32 j = 0; j < n; j++) {
-                    DWORD gle = CreateIpForwardEntry(rows + j);
-                    if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) allok = 0;
+                if (G.wt_sess) {
+                    u8 rows[2][112];
+                    i32 n = cidr_rows2(p->cidrs + k, rows, G.wt_luid, idx);
+                    for (i32 j = 0; j < n; j++) {
+                        DWORD gle = wt.create_fwd2(rows[j]);
+                        if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                            allok = 0;
+                            if (tries == 0) tlog_err("cidr route failed", gle);
+                        }
+                    }
+                } else {
+                    MIB_IPFORWARDROW rows[2];
+                    i32 n = cidr_rows(p->cidrs + k, rows, htonl(G.tun_remote), idx);
+                    for (i32 j = 0; j < n; j++) {
+                        DWORD gle = CreateIpForwardEntry(rows + j);
+                        if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                            allok = 0;
+                            if (tries == 0) tlog_err("cidr route failed", gle);
+                        }
+                    }
                 }
             }
         }
@@ -1011,31 +1196,56 @@ static i32 cmd_run(Conf *c)
     G.quit = CreateEventW(0, TRUE, FALSE, 0);
     G.conf = c;
 
-    // TAP
-    s8 guid = tap_guid(perm, c->adapter);
-    if (!guid.data) die("no TAP-Windows adapter found\n");
-    HANDLE tap = tap_open(guid);
-    if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
-    u32 media = 1;
-    if (!tap_ioctl(tap, TAP_IOCTL_SET_MEDIA_STATUS, &media, 4, 0, 0))
-        die("SET_MEDIA_STATUS failed\n");
-    u8 ver[64] = {};
-    tap_ioctl(tap, TAP_IOCTL_GET_VERSION, 0, 0, ver, sizeof(ver));
-    // TUN subnet mode: {local, network, netmask} — all in network order
-    u32 local = c->ip, mask = c->mask;
-    u32 ep[3] = {htonl(local), htonl(local & mask), htonl(mask)};
-    if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_TUN, ep, sizeof(ep), 0, 0))
-        die("CONFIG_TUN failed\n");
+    // tunnel device: wintun when its DLL resolves (Vista+), else TAP
+    HANDLE tap = 0;
+    u32 local = c->ip, mask = c->mask, remote;
+    s8 guid = {};
+    if (wintun_load()) {
+        const wchar_t *wname = towide(perm, c->name);
+        WTA ad = wt.open(wname);
+        if (!ad) ad = wt.create(wname, L"WireGuardXP", 0);
+        if (!ad) die("WintunCreateAdapter failed\n");
+        G.wt_ad = ad;
+        G.wt_sess = wt.start(ad, 4 << 20);
+        if (!G.wt_sess) die("WintunStartSession failed\n");
+        u64 luid = 0;
+        wt.luid(ad, &luid);
+        G.wt_luid = luid;
+        DWORD ifidx = 0;
+        if (wt.luid_to_index(&luid, &ifidx) || !ifidx)
+            die("wintun adapter has no ifindex\n");
+        G.if_index = ifidx;
+        if (!wintun_set_addr(luid, ifidx, local, mask))
+            tlog("CreateUnicastIpAddressEntry failed\n");
+        remote = 0;                     // on-link: v1 route API wants a
+                                        // zero nexthop (own address gets
+                                        // ERROR_BAD_ARGUMENTS on Vista+)
+        guid = nic_guid_by_index(perm, ifidx);
+    } else {
+        guid = tap_guid(perm, c->adapter);
+        if (!guid.data) die("no TAP-Windows adapter found\n");
+        tap = tap_open(guid);
+        if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
+        u32 media = 1;
+        if (!tap_ioctl(tap, TAP_IOCTL_SET_MEDIA_STATUS, &media, 4, 0, 0))
+            die("SET_MEDIA_STATUS failed\n");
+        u8 ver[64] = {};
+        tap_ioctl(tap, TAP_IOCTL_GET_VERSION, 0, 0, ver, sizeof(ver));
+        // TUN subnet mode: {local, network, netmask} — all in network order
+        u32 ep[3] = {htonl(local), htonl(local & mask), htonl(mask)};
+        if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_TUN, ep, sizeof(ep), 0, 0))
+            die("CONFIG_TUN failed\n");
 
-    // adapter is DHCP-enabled: arm the driver's built-in DHCP server so it
-    // hands us `local`; a static AddIPAddress gets dropped on DHCP renew
-    u32 remote = (local & mask) | (~mask & 0xfffffffe); // last usable, fake gw
-    u32 dm[4] = {htonl(local), htonl(mask), htonl(remote), htonl(31536000)};
-    if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_MASQ, dm, sizeof(dm), 0, 0))
-        tlog("DHCP_MASQ failed, adapter may not get an address\n");
+        // adapter is DHCP-enabled: arm the driver's built-in DHCP server so
+        // it hands us `local`; a static AddIPAddress is dropped on DHCP renew
+        remote = (local & mask) | (~mask & 0xfffffffe); // last usable, fake gw
+        u32 dm[4] = {htonl(local), htonl(mask), htonl(remote), htonl(31536000)};
+        if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_MASQ, dm, sizeof(dm), 0, 0))
+            tlog("DHCP_MASQ failed, adapter may not get an address\n");
+    }
 
     G.guid = guid;
-    if (c->dns.len) set_dns(guid, c->dns);
+    if (c->dns.len && guid.data) set_dns(guid, c->dns);
 
     // UDP socket
     SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -1121,7 +1331,7 @@ static i32 cmd_run(Conf *c)
 
     tlog("tunnel up\n");
     HANDLE t1 = CreateThread(0, 0, udp_thread, 0, 0, 0);
-    HANDLE t2 = CreateThread(0, 0, tap_thread, 0, 0, 0);
+    HANDLE t2 = CreateThread(0, 0, G.wt_sess ? wintun_thread : tap_thread, 0, 0, 0);
     HANDLE t3 = CreateThread(0, 0, timer_thread, 0, 0, 0);
     HANDLE t4 = CreateThread(0, 0, pipe_thread, 0, 0, 0);
     HANDLE t5 = CreateThread(0, 0, tapw_thread, 0, 0, 0);
@@ -1137,17 +1347,26 @@ static i32 cmd_run(Conf *c)
     // remove routes
     if (G.if_index) {
         for (i32 i = 0; i < c->npeers; i++) {
-            if (G.peers[i].ep.sin_addr.s_addr && G.esc_gw) {
+            u32 eph = ntohl(G.peers[i].ep.sin_addr.s_addr);
+            if (eph && (eph >> 24) != 127 && G.esc_gw) {
                 MIB_IPFORWARDROW r;
                 escape_row(&G.peers[i].ep, &r);
                 DeleteIpForwardEntry(&r);
             }
             for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
-                MIB_IPFORWARDROW rows[2];
-                i32 n = cidr_rows(c->peers[i].cidrs + k, rows,
-                                  htonl(remote), G.if_index);
-                for (i32 j = 0; j < n; j++)
-                    DeleteIpForwardEntry(rows + j);
+                if (G.wt_sess) {
+                    u8 rows[2][112];
+                    i32 n = cidr_rows2(c->peers[i].cidrs + k, rows,
+                                       G.wt_luid, G.if_index);
+                    for (i32 j = 0; j < n; j++)
+                        wt.delete_fwd2(rows[j]);
+                } else {
+                    MIB_IPFORWARDROW rows[2];
+                    i32 n = cidr_rows(c->peers[i].cidrs + k, rows,
+                                      htonl(remote), G.if_index);
+                    for (i32 j = 0; j < n; j++)
+                        DeleteIpForwardEntry(rows + j);
+                }
             }
         }
     }

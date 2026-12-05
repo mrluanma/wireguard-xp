@@ -42,6 +42,52 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wg selftest failed" }
           if (-not (Test-Path .\wg-gui.exe)) { throw "wg-gui.exe missing" }
 
+      # two wintun adapters peering over loopback: the same test topology
+      # used for multi-TAP on XP, and the only wintun runtime coverage
+      # possible without a second IP stack
+      - name: wintun loopback test
+        shell: pwsh
+        run: |
+          curl -sLO https://www.wintun.net/builds/wintun-0.14.1.zip
+          Expand-Archive wintun-0.14.1.zip wintun
+          Copy-Item wintun\wintun\bin\x86\wintun.dll .
+
+          $ka = (.\wg.exe genkey).Trim()
+          $kb = (.\wg.exe genkey).Trim()
+          $pa = ($ka | .\wg.exe pubkey).Trim()
+          $pb = ($kb | .\wg.exe pubkey).Trim()
+          if (-not $pa -or -not $pb) { throw "keygen failed" }
+
+          "[Interface]`nPrivateKey = $ka`nAddress = 10.90.0.1/30`nListenPort = 51901`n`n[Peer]`nPublicKey = $pb`nEndpoint = 127.0.0.1:51902`nAllowedIPs = 192.168.64.99/32`n" | Out-File -Encoding ascii za.conf
+          "[Interface]`nPrivateKey = $kb`nAddress = 10.92.0.1/30`nListenPort = 51902`n`n[Peer]`nPublicKey = $pa`nEndpoint = 127.0.0.1:51901`nAllowedIPs = 192.168.64.98/32`n" | Out-File -Encoding ascii zb.conf
+
+          New-NetFirewallRule -DisplayName wgxp-wintun -Direction Inbound -Program "$PWD\wg.exe" -Action Allow | Out-Null
+
+          Start-Process -FilePath .\wg.exe -ArgumentList "run za.conf" -RedirectStandardOutput za.log -RedirectStandardError za.err
+          Start-Process -FilePath .\wg.exe -ArgumentList "run zb.conf" -RedirectStandardOutput zb.log -RedirectStandardError zb.err
+          Start-Sleep 12
+          Get-Content za.log, zb.log, za.err, zb.err -ErrorAction SilentlyContinue
+          Get-NetAdapter | Format-Table Name, InterfaceDescription, Status
+          Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -match "^10\.9" } | Format-Table InterfaceAlias, IPAddress, PrefixLength
+
+          $u = New-Object System.Net.Sockets.UdpClient
+          $b = New-Object byte[] 1400
+          1..20000 | ForEach-Object { $u.Send($b, $b.Length, "192.168.64.99", 9999) | Out-Null }
+          1..20000 | ForEach-Object { $u.Send($b, $b.Length, "192.168.64.98", 9999) | Out-Null }
+          Start-Sleep 2
+
+          $za = .\wg.exe show za | Out-String
+          $zb = .\wg.exe show zb | Out-String
+          $za; $zb
+          route print -4 | Select-String "192.168.64|10\.9"
+          Get-Content za.log, zb.log | Select-String "failed|timed"
+          if ($za -notmatch "latest_handshake" -or $zb -notmatch "latest_handshake") { throw "no handshake over loopback" }
+          $rxa = [int64][regex]::Match($za, "transfer_rx=(\d+)").Groups[1].Value
+          $rxb = [int64][regex]::Match($zb, "transfer_rx=(\d+)").Groups[1].Value
+          if ($rxa -lt 1000000 -or $rxb -lt 1000000) { throw "no decrypted tunnel traffic: rx=$rxa/$rxb" }
+          .\wg.exe down za
+          .\wg.exe down zb
+
       - name: Installer
         run: |
           # w64devkit's makensis ships x86 stubs; choco's nsis is amd64-only

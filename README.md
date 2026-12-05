@@ -17,6 +17,13 @@ and an NSIS installer that bundles the TAP-Win32 network driver.
 - One TAP-Win32 (`tap0901`) network adapter — installed automatically
   by the setup program, or manually with `wg install-tap driver\oem5.inf`
 
+The same `wg.exe` also runs on Vista and later (x86 or x64 via WoW64):
+if `wintun.dll` resolves next to the exe it uses a
+[wintun](https://www.wintun.net) adapter automatically — the signed
+driver installs itself on first run and no `install-tap` is needed.
+Wintun does not support XP, so the TAP backend remains the fallback
+there and on machines without the DLL.
+
 ## Install
 
 `wireguard-xp-setup.exe` installs `wg.exe` and `wg-gui.exe` to
