@@ -96,6 +96,7 @@ struct Conf {
     u32     listen = 0;
     u32     ip = 0, mask = 0;
     s8      dns = {};
+    u32     adapter = 0;    // nth tap0901/tap0801 adapter (extension)
     PeerCfg peers[8];
     i32     npeers = 0;
 };
@@ -189,6 +190,8 @@ static Conf *parse_conf(Arena *a, s8 path)
                 i64 v; if (parse_int(val, &v)) c->listen = (u32)v;
             } else if (key == "DNS") {
                 c->dns = copy(a, val);
+            } else if (key == "Adapter") {
+                i64 v; if (parse_int(val, &v) && v >= 0) c->adapter = (u32)v;
             }
         } else {      // [Peer]
             if (key == "PublicKey") {
@@ -240,7 +243,7 @@ static Conf *parse_conf(Arena *a, s8 path)
 #define TAP_IOCTL_CONFIG_DHCP_SET_OPT     TAP_CONTROL_CODE(9, METHOD_BUFFERED)
 #define TAP_IOCTL_CONFIG_TUN              TAP_CONTROL_CODE(10, METHOD_BUFFERED)
 
-static s8 tap_guid(Arena *a)
+static s8 tap_guid(Arena *a, u32 want = 0)
 {
     HKEY cls;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -268,7 +271,7 @@ static s8 tap_guid(Arena *a)
         DWORD glen = sizeof(guid);
         ok = RegQueryValueExW(k, L"NetCfgInstanceId", 0, 0, (LPBYTE)guid, &glen);
         RegCloseKey(k);
-        if (!ok) return fromwide(a, guid, lstrlenW(guid));
+        if (!ok && !want--) return fromwide(a, guid, lstrlenW(guid));
     }
     RegCloseKey(cls);
     return s8{};
@@ -915,7 +918,7 @@ static i32 cmd_run(Conf *c)
     G.conf = c;
 
     // TAP
-    s8 guid = tap_guid(perm);
+    s8 guid = tap_guid(perm, c->adapter);
     if (!guid.data) die("no TAP-Windows adapter found\n");
     HANDLE tap = tap_open(guid);
     if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
@@ -1344,7 +1347,7 @@ static LONG WINAPI oncrash(EXCEPTION_POINTERS *ep)
 
 // devcon-style driver install: stage the inf, create a root-enumerated
 // devnode for the hardware id, then bind the driver to it
-static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid)
+static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
 {
     Arena tmp(*a);
     wchar_t *winf = towide(&tmp, inf_path);
@@ -1361,7 +1364,7 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid)
     }
 
     // dedup: if a devnode with this hwid already exists, we're done
-    {
+    if (!force) {
         HDEVINFO all = SetupDiGetClassDevsW(0, 0, 0, DIGCF_ALLCLASSES | DIGCF_PRESENT);
         if (all != INVALID_HANDLE_VALUE) {
             SP_DEVINFO_DATA d;
@@ -1413,17 +1416,22 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid)
         SetupDiDestroyDeviceInfoList(hdi);
         return 1;
     }
-    u8 hwids[128];
-    memset(hwids, 0, sizeof(hwids));
-    memcpy(hwids, hwid.data, hwid.len < 120 ? hwid.len : 120);
+    wchar_t hwids[64];
+    {
+        size n = hwid.len < 62 ? hwid.len : 62;
+        for (size i = 0; i < n; i++) hwids[i] = hwid.data[i];
+        hwids[n] = hwids[n + 1] = 0;    // REG_MULTI_SZ terminator
+    }
     if (!SetupDiSetDeviceRegistryPropertyW(hdi, &did, SPDRP_HARDWAREID,
-                                           hwids, sizeof(hwids))) {
+                                           (BYTE *)hwids,
+                                           (lstrlenW(hwids) + 2) * 2)) {
         print(err, "set hwid failed\n");
         flush(err);
         SetupDiDestroyDeviceInfoList(hdi);
         return 1;
     }
-    if (!SetupDiRegisterDeviceInfo(hdi, &did, SPRDI_FIND_DUPS, 0, 0, 0)) {
+    if (!SetupDiRegisterDeviceInfo(hdi, &did, force ? 0 : SPRDI_FIND_DUPS,
+                                   0, 0, 0)) {
         print(err, "register failed, gle=");
         print(err, (i64)GetLastError());
         print(err, "\n");
@@ -1458,7 +1466,7 @@ extern "C" void mainCRTStartup(void)
 
     Slice<s8> args = getargs(perm);
     if (args.len < 2) {
-        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>|install-tap <inf> [hwid]\n");
+        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>|install-tap <inf> [hwid] [force]\n");
         flush(err);
         ExitProcess(1);
     }
@@ -1476,7 +1484,8 @@ extern "C" void mainCRTStartup(void)
         ExitProcess(cmd_down(perm, args[2]));
     } else if (cmd == "install-tap" && args.len > 2) {
         s8 hwid = args.len > 3 ? args[3] : s8{(u8 *)"tap0901", 7};
-        ExitProcess(cmd_install_tap(perm, args[2], hwid));
+        bool force = args.len > 4 && args[4] == "force";
+        ExitProcess(cmd_install_tap(perm, args[2], hwid, force));
     }
     print(err, "wg: unknown command\n");
     flush(err);
