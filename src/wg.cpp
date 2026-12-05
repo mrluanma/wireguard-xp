@@ -1664,7 +1664,18 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
         flush(err);
     }
 
-    // dedup: if a devnode with this hwid already exists, we're done
+    wchar_t whwid[64];
+    {
+        size n = hwid.len < 63 ? hwid.len : 63;
+        for (size i = 0; i < n; i++) whwid[i] = hwid.data[i];
+        whwid[n] = 0;
+    }
+
+    // dedup: a devnode with this hwid AND a bound driver means we're done.
+    // A matching node with no driver is an orphan from a failed install —
+    // fall through to UpdateDriverForPlugAndPlayDevices to bind it instead
+    // of creating yet another node.
+    bool orphan = false;
     if (!force) {
         HDEVINFO all = SetupDiGetClassDevsW(0, 0, 0, DIGCF_ALLCLASSES | DIGCF_PRESENT);
         if (all != INVALID_HANDLE_VALUE) {
@@ -1680,65 +1691,67 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
                 for (u8 *p = hw; *p; p += strlen((char *)p) + 1)
                     if (hwid.len == strlen((char *)p) &&
                         !memcmp(hwid.data, p, hwid.len)) {
-                        SetupDiDestroyDeviceInfoList(all);
-                        print(out, "already installed\n");
-                        flush(out);
-                        return 0;
+                        u8 drv[256];
+                        if (SetupDiGetDeviceRegistryPropertyW(all, &d, SPDRP_DRIVER,
+                                                            0, drv, sizeof(drv), 0)) {
+                            SetupDiDestroyDeviceInfoList(all);
+                            print(out, "already installed\n");
+                            flush(out);
+                            return 0;
+                        }
+                        orphan = true;
                     }
             }
             SetupDiDestroyDeviceInfoList(all);
         }
     }
 
-    static const GUID CLS_NET =
-        {0x4d36e972, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
-    HDEVINFO hdi = SetupDiCreateDeviceInfoList(&CLS_NET, 0);
-    if (hdi == INVALID_HANDLE_VALUE) {
-        print(err, "SetupDiCreateDeviceInfoList failed\n");
-        flush(err);
-        return 1;
-    }
-    wchar_t whwid[64];
-    {
-        size n = hwid.len < 63 ? hwid.len : 63;
-        for (size i = 0; i < n; i++) whwid[i] = hwid.data[i];
-        whwid[n] = 0;
-    }
-    SP_DEVINFO_DATA did;
-    memset(&did, 0, sizeof(did));
-    did.cbSize = sizeof(did);
-    if (!SetupDiCreateDeviceInfoW(hdi, whwid, &CLS_NET,
-                                  L"WireGuard XP TAP Adapter", 0,
-                                  DICD_GENERATE_ID, &did)) {
-        print(err, "SetupDiCreateDeviceInfo failed, gle=");
-        print(err, (i64)GetLastError());
-        print(err, "\n");
-        flush(err);
-        SetupDiDestroyDeviceInfoList(hdi);
-        return 1;
-    }
-    wchar_t hwids[64];
-    {
-        size n = hwid.len < 62 ? hwid.len : 62;
-        for (size i = 0; i < n; i++) hwids[i] = hwid.data[i];
-        hwids[n] = hwids[n + 1] = 0;    // REG_MULTI_SZ terminator
-    }
-    if (!SetupDiSetDeviceRegistryPropertyW(hdi, &did, SPDRP_HARDWAREID,
-                                           (BYTE *)hwids,
-                                           (lstrlenW(hwids) + 2) * 2)) {
-        print(err, "set hwid failed\n");
-        flush(err);
-        SetupDiDestroyDeviceInfoList(hdi);
-        return 1;
-    }
-    if (!SetupDiRegisterDeviceInfo(hdi, &did, force ? 0 : SPRDI_FIND_DUPS,
-                                   0, 0, 0)) {
-        print(err, "register failed, gle=");
-        print(err, (i64)GetLastError());
-        print(err, "\n");
-        flush(err);
-        SetupDiDestroyDeviceInfoList(hdi);
-        return 1;
+    HDEVINFO hdi = INVALID_HANDLE_VALUE;
+    if (!orphan) {
+        static const GUID CLS_NET =
+            {0x4d36e972, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+        hdi = SetupDiCreateDeviceInfoList(&CLS_NET, 0);
+        if (hdi == INVALID_HANDLE_VALUE) {
+            print(err, "SetupDiCreateDeviceInfoList failed\n");
+            flush(err);
+            return 1;
+        }
+        SP_DEVINFO_DATA did;
+        memset(&did, 0, sizeof(did));
+        did.cbSize = sizeof(did);
+        if (!SetupDiCreateDeviceInfoW(hdi, whwid, &CLS_NET,
+                                      L"WireGuard XP TAP Adapter", 0,
+                                      DICD_GENERATE_ID, &did)) {
+            print(err, "SetupDiCreateDeviceInfo failed, gle=");
+            print(err, (i64)GetLastError());
+            print(err, "\n");
+            flush(err);
+            SetupDiDestroyDeviceInfoList(hdi);
+            return 1;
+        }
+        wchar_t hwids[64];
+        {
+            size n = hwid.len < 62 ? hwid.len : 62;
+            for (size i = 0; i < n; i++) hwids[i] = hwid.data[i];
+            hwids[n] = hwids[n + 1] = 0;    // REG_MULTI_SZ terminator
+        }
+        if (!SetupDiSetDeviceRegistryPropertyW(hdi, &did, SPDRP_HARDWAREID,
+                                               (BYTE *)hwids,
+                                               (lstrlenW(hwids) + 2) * 2)) {
+            print(err, "set hwid failed\n");
+            flush(err);
+            SetupDiDestroyDeviceInfoList(hdi);
+            return 1;
+        }
+        if (!SetupDiRegisterDeviceInfo(hdi, &did, force ? 0 : SPRDI_FIND_DUPS,
+                                       0, 0, 0)) {
+            print(err, "register failed, gle=");
+            print(err, (i64)GetLastError());
+            print(err, "\n");
+            flush(err);
+            SetupDiDestroyDeviceInfoList(hdi);
+            return 1;
+        }
     }
     BOOL reboot = FALSE;
     if (!UpdateDriverForPlugAndPlayDevicesW(0, whwid, winf,
@@ -1747,10 +1760,10 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
         print(err, (i64)GetLastError());
         print(err, "\n");
         flush(err);
-        SetupDiDestroyDeviceInfoList(hdi);
+        if (hdi != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(hdi);
         return 1;
     }
-    SetupDiDestroyDeviceInfoList(hdi);
+    if (hdi != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(hdi);
     print(out, "installed\n");
     flush(out);
     return 0;
