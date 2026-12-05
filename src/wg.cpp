@@ -900,10 +900,10 @@ static void set_dns(s8 guid, s8 dns)
 // remote end can only be installed once the interface holds a real address
 static u32 adapter_ready(s8 guid)
 {
-    IP_ADAPTER_INFO *info = alloc<IP_ADAPTER_INFO>(perm, 16);
-    DWORD len = sizeof(*info) * 16;
+    IP_ADAPTER_INFO info[32];
+    DWORD len = sizeof(info);
     if (GetAdaptersInfo(info, &len)) return 0;
-    for (IP_ADAPTER_INFO *it = info; it; it = it->Next) {
+    for (IP_ADAPTER_INFO *it = info; it && (u8 *)it < (u8 *)info + len; it = it->Next) {
         s8 gn = {(u8 *)it->AdapterName, (size)strlen(it->AdapterName)};
         if (!(gn == guid)) continue;
         char *ip = it->IpAddressList.IpAddress.String;
@@ -966,15 +966,13 @@ static void escape_row(const sockaddr_in *ep, MIB_IPFORWARDROW *r)
 }
 
 // install a route per allowed cidr via the link's remote end, retrying
-// until the adapter is ready; then keeps the endpoint escape fresh at 1Hz
-// so roaming peers stay reachable
+// until the adapter is ready; a roaming endpoint is not re-resolved —
+// wg down/up refreshes it
 static DWORD WINAPI route_thread(void *)
 {
     find_escape();
-    i32 tries = 0, done = 0;
-    for (;;) {
-        if (WaitForSingleObject(G.quit, done ? 1000 : 250) == WAIT_OBJECT_0)
-            return 0;
+    for (i32 tries = 0; tries <= 240; tries++) {
+        if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
         u32 idx = adapter_ready(G.guid);
         if (!idx) continue;
         G.if_index = idx;
@@ -996,9 +994,10 @@ static DWORD WINAPI route_thread(void *)
                 }
             }
         }
-        if (allok) done = 1;
-        else if (++tries > 240) { tlog("route add timed out\n"); return 0; }
+        if (allok) return 0;
     }
+    tlog("route add timed out\n");
+    return 0;
 }
 
 static i32 cmd_run(Conf *c)
