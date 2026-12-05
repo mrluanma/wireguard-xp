@@ -330,6 +330,7 @@ struct Tun {
     sockaddr_in conn_ep;
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
+    s8         guid;              // adapter NetCfgInstanceId
     HANDLE     quit;              // event: set to stop
     u64        tsc_per_ms;        // calibrated rdtsc rate
     CRITICAL_SECTION lock;
@@ -894,15 +895,50 @@ static void set_dns(s8 guid, s8 dns)
     }
 }
 
-static u32 adapter_index(s8 guid)
+// adapter's DHCP_MASQ address arrives asynchronously; routes via the link's
+// remote end can only be installed once the interface holds a real address
+static u32 adapter_ready(s8 guid)
 {
     IP_ADAPTER_INFO *info = alloc<IP_ADAPTER_INFO>(perm, 16);
     DWORD len = sizeof(*info) * 16;
     if (GetAdaptersInfo(info, &len)) return 0;
     for (IP_ADAPTER_INFO *it = info; it; it = it->Next) {
         s8 gn = {(u8 *)it->AdapterName, (size)strlen(it->AdapterName)};
-        if (gn == guid) return it->Index;
+        if (!(gn == guid)) continue;
+        char *ip = it->IpAddressList.IpAddress.String;
+        if (!lstrcmpA(ip, "0.0.0.0") || !memcmp(ip, "169.254.", 8)) continue;
+        return it->Index;
     }
+    return 0;
+}
+
+// install a route per allowed cidr via the link's remote end, retrying
+// until the adapter is ready; gives up after ~60s
+static DWORD WINAPI route_thread(void *)
+{
+    for (i32 t = 0; t < 240; t++) {
+        if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
+        u32 idx = adapter_ready(G.guid);
+        if (!idx) continue;
+        G.if_index = idx;
+        i32 allok = 1;
+        for (i32 i = 0; i < G.conf->npeers; i++)
+            for (i32 k = 0; k < G.conf->peers[i].ncidrs; k++) {
+                Cidr *cd = G.conf->peers[i].cidrs + k;
+                MIB_IPFORWARDROW r = {};
+                r.dwForwardDest = htonl(cd->ip);
+                r.dwForwardMask = htonl(cd->mask);
+                r.dwForwardNextHop = htonl(G.tun_remote);
+                r.dwForwardIfIndex = idx;
+                r.dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
+                r.dwForwardProto = MIB_IPPROTO_NETMGMT;
+                r.dwForwardMetric1 = 1;
+                DWORD gle = CreateIpForwardEntry(&r);
+                if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) allok = 0;
+            }
+        if (allok) return 0;
+    }
+    tlog("route add timed out\n");
     return 0;
 }
 
@@ -940,23 +976,7 @@ static i32 cmd_run(Conf *c)
     if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_MASQ, dm, sizeof(dm), 0, 0))
         tlog("DHCP_MASQ failed, adapter may not get an address\n");
 
-    u32 idx = adapter_index(guid);
-    if (idx) {
-        // routes for each allowed cidr via the remote end of the link
-        for (i32 i = 0; i < c->npeers; i++)
-            for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
-                Cidr *cd = c->peers[i].cidrs + k;
-                MIB_IPFORWARDROW r = {};
-                r.dwForwardDest = htonl(cd->ip);
-                r.dwForwardMask = htonl(cd->mask);
-                r.dwForwardNextHop = htonl(remote);
-                r.dwForwardIfIndex = idx;
-                r.dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
-                r.dwForwardProto = MIB_IPPROTO_NETMGMT;
-                r.dwForwardMetric1 = 1;
-                CreateIpForwardEntry(&r);
-            }
-    }
+    G.guid = guid;
     if (c->dns.len) set_dns(guid, c->dns);
 
     // UDP socket
@@ -981,7 +1001,6 @@ static i32 cmd_run(Conf *c)
     G.tap = tap;
     G.udp = udp;
     G.tun_remote = remote;
-    G.if_index = idx;
     G.npeers = c->npeers;
     G.peers = alloc<Peer>(perm, c->npeers);
     for (i32 i = 0; i < c->npeers; i++) {
@@ -1049,6 +1068,7 @@ static i32 cmd_run(Conf *c)
     HANDLE t4 = CreateThread(0, 0, pipe_thread, 0, 0, 0);
     HANDLE t5 = CreateThread(0, 0, tapw_thread, 0, 0, 0);
     HANDLE t6 = CreateThread(0, 0, udpw_thread, 0, 0, 0);
+    HANDLE t7 = CreateThread(0, 0, route_thread, 0, 0, 0);
     WaitForSingleObject(G.quit, INFINITE);
     if (t1) TerminateThread(t1, 0);
     if (t2) TerminateThread(t2, 0);
@@ -1057,7 +1077,7 @@ static i32 cmd_run(Conf *c)
     if (t5) TerminateThread(t5, 0);
     if (t6) TerminateThread(t6, 0);
     // remove routes
-    if (idx) {
+    if (G.if_index) {
         for (i32 i = 0; i < c->npeers; i++)
             for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
                 Cidr *cd = c->peers[i].cidrs + k;
@@ -1065,7 +1085,7 @@ static i32 cmd_run(Conf *c)
                 r.dwForwardDest = htonl(cd->ip);
                 r.dwForwardMask = htonl(cd->mask);
                 r.dwForwardNextHop = htonl(remote);
-                r.dwForwardIfIndex = idx;
+                r.dwForwardIfIndex = G.if_index;
                 DeleteIpForwardEntry(&r);
             }
     }
