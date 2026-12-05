@@ -1,6 +1,7 @@
 # wireguard-xp
 
-WireGuard client for Windows XP (i386), nullprogram/skeeto coding style
+WireGuard client for Windows XP through Windows 11 (i386; x64 via WoW64),
+nullprogram/skeeto coding style
 (freestanding `-nostdlib` C++, arenas, counted `s8` strings, no STL).
 
 ## Layout
@@ -13,7 +14,8 @@ WireGuard client for Windows XP (i386), nullprogram/skeeto coding style
   `Slice`, `bufout`, utf8<->16 helpers, base64, freestanding `mem*`/`strlen`,
   `now_ms`/`mono_ms`.
 - `src/wg.cpp` — `wg.exe`: `genkey|pubkey|selftest|run <conf>|show <name>|down <name>`.
-  `run` = TAP setup + UDP/TAP/timer/pipe threads; named pipe
+  `run` = TAP (XP) or wintun (Vista+) setup + UDP/device/timer/pipe threads;
+  named pipe
   `\\.\pipe\wgxp-<name>` serves UAPI `get=1` / `down=1`.
 - `src/wg-gui.cpp` — `wg-gui.exe`: window listing `*.conf` next to the exe,
   Activate/Deactivate/Refresh, live status via the same pipe.
@@ -55,3 +57,10 @@ WireGuard client for Windows XP (i386), nullprogram/skeeto coding style
   inbound while TCP works: `netsh firewall set icmpsetting 8 enable`.
 - `RegQueryValueExW` wants `L"NetCfgInstanceId"` for the adapter GUID; device
   path is `\\.\Global\{GUID}.tap`.
+- **Wintun backend**: `wintun.dll` + all Vista+ iphlpapi exports resolved via
+  `GetProcAddress` at startup — success means wintun, failure means TAP, so
+  the same exe runs on XP. Hand-pack `MIB_UNICASTIPADDRESS_ROW` (80B) and
+  `MIB_IPFORWARD_ROW2` (104B) by offset: i686-gcc aligns u64 to 4, MSVC to 8.
+  Wintun routes MUST go through `CreateIpForwardEntry2` — the v1 API rejects
+  every on-link row on a wintun NIC (err=160). wintun CI test on
+  windows-latest: two adapters peering over 127.0.0.1.

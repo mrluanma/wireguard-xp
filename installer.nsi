@@ -1,5 +1,7 @@
 !include "MUI2.nsh"
 !include "StrFunc.nsh"
+!include "WinVer.nsh"
+!include "LogicLib.nsh"
 ${Using:StrFunc} StrRep
 ${Using:StrFunc} UnStrRep
 
@@ -38,9 +40,14 @@ Section "Install"
     File "wg.exe"
     File "wg-gui.exe"
     File "UNLICENSE"
-    SetOutPath "$INSTDIR\driver"
-    File "driver\oem5.inf"
-    File "driver\tap0901.sys"
+    ; Vista+ uses wintun; XP keeps the bundled TAP driver
+    ${If} ${AtLeastWinVista}
+        File "driver\wintun.dll"
+    ${Else}
+        SetOutPath "$INSTDIR\driver"
+        File "driver\oem5.inf"
+        File "driver\tap0901.sys"
+    ${EndIf}
 
     WriteRegStr HKLM "Software\WireGuardXP" "InstallDir" "$INSTDIR"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WireGuardXP" \
@@ -51,10 +58,20 @@ Section "Install"
         "DisplayIcon" '"$INSTDIR\wg-gui.exe",0'
 
     ; the unsigned-driver prompt may appear; the user clicks Continue Anyway
-    DetailPrint "Installing TAP network adapter..."
-    SetOutPath "$INSTDIR"
-    ExecWait '"$INSTDIR\wg.exe" install-tap "$INSTDIR\driver\oem5.inf"' $0
-    DetailPrint "install-tap exit code: $0"
+    ${If} ${AtLeastWinVista}
+        DetailPrint "Adding firewall exception..."
+        ExecWait 'netsh advfirewall firewall add rule name="WireGuard XP" dir=in action=allow program="$INSTDIR\wg.exe" enable=yes' $0
+        DetailPrint "netsh advfirewall exit code: $0"
+    ${Else}
+        DetailPrint "Installing TAP network adapter..."
+        SetOutPath "$INSTDIR"
+        ExecWait '"$INSTDIR\wg.exe" install-tap "$INSTDIR\driver\oem5.inf"' $0
+        DetailPrint "install-tap exit code: $0"
+        ; without this the first Activate pops a Windows Security Alert
+        DetailPrint "Adding firewall exception..."
+        ExecWait 'netsh firewall add allowedprogram "$INSTDIR\wg.exe" "WireGuard XP" ENABLE' $0
+        DetailPrint "netsh firewall exit code: $0"
+    ${EndIf}
 
     ; resolve the real common shell folders; $DESKTOP/$SMPROGRAMS can be
     ; unusable on XP and even SHGetFolderPath returns forward slashes for
@@ -81,6 +98,11 @@ Section "Uninstall"
     RMDir /r "$0\WireGuard XP"
     DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WireGuardXP"
     DeleteRegKey HKLM "Software\WireGuardXP"
+    ${If} ${AtLeastWinVista}
+        ExecWait 'netsh advfirewall firewall delete rule name="WireGuard XP"'
+    ${Else}
+        ExecWait 'netsh firewall delete allowedprogram "$INSTDIR\wg.exe"'
+    ${EndIf}
     ; the TAP adapter is left installed; remove it from Device Manager if unwanted
     RMDir /r "$INSTDIR"
 SectionEnd

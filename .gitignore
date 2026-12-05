@@ -1,3 +1,6 @@
 *.exe
 wgtun/target/
 src/wg.res
+driver/wintun.dll
+wintun-*.zip
+wintun-*/

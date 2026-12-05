@@ -1,34 +1,39 @@
 # WireGuard XP
 
-A WireGuard client for Windows XP.
+A WireGuard client for Windows XP — and every Windows release since.
 
 WireGuard is roughly 15 years younger than Windows XP — XP shipped in
 October 2001, WireGuard's first release was in 2016, and XP lost
 support entirely two years before that. This project ports a working
 WireGuard tunnel back to it anyway: a freestanding C++ engine (no CRT)
 linked against a Rust `no_std` WireGuard core, a small GUI manager,
-and an NSIS installer that bundles the TAP-Win32 network driver.
+and an NSIS installer. The same i386 binaries run unmodified on
+Vista through Windows 11, including x64 editions via WoW64.
 
 ![WireGuard XP GUI](docs/screenshot.png)
 
 ## Requirements
 
-- Windows XP SP3 (i386)
-- One TAP-Win32 (`tap0901`) network adapter — installed automatically
-  by the setup program, or manually with `wg install-tap driver\oem5.inf`
+- Windows XP SP3 (i386) — one TAP-Win32 (`tap0901`) network adapter,
+  installed automatically by the setup program or manually with
+  `wg install-tap driver\oem5.inf`
+- Windows Vista or later (x86, or x64 via WoW64) — the bundled x86
+  `wintun.dll`; no TAP adapter is installed on these systems
 
-The same `wg.exe` also runs on Vista and later (x86 or x64 via WoW64):
-if `wintun.dll` resolves next to the exe it uses a
-[wintun](https://www.wintun.net) adapter automatically — the signed
-driver installs itself on first run and no `install-tap` is needed.
-Wintun does not support XP, so the TAP backend remains the fallback
-there and on machines without the DLL.
+The driver backend is picked automatically at startup: if
+`wintun.dll` resolves next to `wg.exe`, a signed
+[wintun](https://www.wintun.net) adapter is created — the driver
+installs itself on first run. Wintun does not support XP, so TAP
+remains the backend there (and on any machine without the DLL).
+On Vista+ the binaries must run elevated — the embedded manifest
+already requests `requireAdministrator`, so shells/UAC handle it.
 
 ## Install
 
 `wireguard-xp-setup.exe` installs `wg.exe` and `wg-gui.exe` to
-`Program Files\WireGuard XP`, installs the TAP adapter, and puts a
-shortcut on the desktop.
+`Program Files\WireGuard XP` and puts a shortcut on the desktop.
+On XP it also installs the TAP adapter; on Vista+ it drops
+`wintun.dll` next to the exes instead.
 
 ## Usage
 
@@ -58,13 +63,16 @@ same `get=1`/`set=1` UAPI protocol as `wg-quick`/`wg` elsewhere.
 
 ```
 wg.exe    freestanding C++ engine — no CRT, entry mainCRTStartup.
-          conf parser, TAP0901 device I/O (overlapped reads), UDP
-          transport, pipelined worker threads, named-pipe UAPI server.
+          conf parser, TAP0901 (XP) or wintun (Vista+) device I/O,
+          UDP transport, pipelined worker threads, named-pipe UAPI
+          server. All Vista+ APIs are resolved at runtime, so one
+          binary covers XP through Windows 11, x86 and x64.
 wgtun/    Rust no_std staticlib — vendored sanstun WireGuard core
           (handshake, ChaCha20-Poly1305, timers, roaming).
 wg-gui.exe  tiny listbox/dialog manager that spawns `wg run` and
           queries tunnels over the pipe.
-driver/   TAP-Win32 V9 (tap0901) INF+SYS bundled for the installer.
+driver/   TAP-Win32 V9 (tap0901) INF+SYS for XP; wintun.dll is
+          fetched and sha256-verified by the Makefile for Vista+.
 ```
 
 ## Building

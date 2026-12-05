@@ -51,6 +51,8 @@ jobs:
           curl -sLO https://www.wintun.net/builds/wintun-0.14.1.zip
           Expand-Archive wintun-0.14.1.zip wintun
           Copy-Item wintun\wintun\bin\x86\wintun.dll .
+          # the Installer step bundles driver\wintun.dll into the setup exe
+          Copy-Item wintun\wintun\bin\x86\wintun.dll driver\
 
           $ka = (.\wg.exe genkey).Trim()
           $kb = (.\wg.exe genkey).Trim()
@@ -95,6 +97,31 @@ jobs:
           7z x w64devkit-x86-2.11.0.7z.exe -y | Out-Null
           .\w64devkit\bin\makensis.exe installer.nsi
           if (-not (Test-Path .\wireguard-xp-setup.exe)) { throw "setup exe missing" }
+
+      - name: Installer smoke test
+        run: |
+          # Vista+ must get wintun.dll next to wg.exe; uninstall must clean up
+          .\wireguard-xp-setup.exe /S
+          $dir = $null
+          1..30 | ForEach-Object {
+            Start-Sleep 1
+            $dir = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\WireGuardXP" -ErrorAction SilentlyContinue
+            if (-not $dir) { $dir = Get-ItemProperty "HKLM:\SOFTWARE\WireGuardXP" -ErrorAction SilentlyContinue }
+            if ($dir -and (Test-Path (Join-Path $dir.InstallDir wintun.dll))) { break }
+          }
+          if (-not $dir) { throw "install never wrote InstallDir" }
+          $dll = Join-Path $dir.InstallDir wintun.dll
+          if (-not (Test-Path $dll)) { throw "wintun.dll not installed on Vista+: $dll" }
+          if (Test-Path "$($dir.InstallDir)\driver\tap0901.sys") { throw "TAP driver installed on Vista+" }
+          if (-not ((netsh advfirewall firewall show rule name="WireGuard XP" 2>&1 | Out-String) -match "Rule Name")) {
+            throw "firewall rule missing"
+          }
+          & "$($dir.InstallDir)\uninstall.exe" /S
+          1..30 | ForEach-Object { Start-Sleep 1; if (-not (Test-Path $dll)) { break } }
+          if (Test-Path $dll) { throw "uninstall left wintun.dll behind" }
+          if ((netsh advfirewall firewall show rule name="WireGuard XP" 2>&1 | Out-String) -match "Rule Name") {
+            throw "firewall rule survived uninstall"
+          }
 
       - name: Package
         run: |
