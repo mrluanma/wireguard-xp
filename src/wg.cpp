@@ -13,6 +13,7 @@
 #include "wgtun.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <iphlpapi.h>
 #include <setupapi.h>
 #include <newdev.h>
@@ -1250,6 +1251,12 @@ static i32 cmd_run(Conf *c)
     // UDP socket
     SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (udp == INVALID_SOCKET) die("socket failed\n");
+    {
+        // don't let an ICMP port-unreachable poison the socket: a
+        // recorded WSAECONNRESET otherwise latches recvfrom indefinitely
+        DWORD b = FALSE, ret = 0;
+        WSAIoctl(udp, SIO_UDP_CONNRESET, &b, sizeof(b), 0, 0, &ret, 0, 0);
+    }
     i32 sbuf = 256 << 10;
     setsockopt(udp, SOL_SOCKET, SO_RCVBUF, (const char *)&sbuf, 4);
     setsockopt(udp, SOL_SOCKET, SO_SNDBUF, (const char *)&sbuf, 4);
