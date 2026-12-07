@@ -327,7 +327,49 @@ pub unsafe extern "C" fn wgt_udp_recv(
     now_ms: i64,
     out: *mut WgtRecv,
 ) -> i32 {
-    if iface.is_null() || src_ip4.is_null() || data.is_null() || out.is_null() {
+    if src_ip4.is_null() {
+        return E_BAD_ARG;
+    }
+    let ip = core::slice::from_raw_parts(src_ip4, 4);
+    let addr = core::net::SocketAddr::from(([ip[0], ip[1], ip[2], ip[3]], src_port));
+    udp_recv(iface, addr, data, len, now_ms, out)
+}
+
+/// Same as `wgt_udp_recv` for an IPv6 source (16-byte address).
+#[no_mangle]
+pub unsafe extern "C" fn wgt_udp_recv6(
+    iface: *mut Iface,
+    src_ip6: *const u8,
+    src_port: u16,
+    data: *const u8,
+    len: i32,
+    now_ms: i64,
+    out: *mut WgtRecv,
+) -> i32 {
+    if src_ip6.is_null() {
+        return E_BAD_ARG;
+    }
+    let ip = core::slice::from_raw_parts(src_ip6, 16);
+    let mut o16 = [0u8; 16];
+    o16.copy_from_slice(ip);
+    let addr = core::net::SocketAddr::V6(core::net::SocketAddrV6::new(
+        core::net::Ipv6Addr::from(o16),
+        src_port,
+        0,
+        0,
+    ));
+    udp_recv(iface, addr, data, len, now_ms, out)
+}
+
+unsafe fn udp_recv(
+    iface: *mut Iface,
+    addr: core::net::SocketAddr,
+    data: *const u8,
+    len: i32,
+    now_ms: i64,
+    out: *mut WgtRecv,
+) -> i32 {
+    if iface.is_null() || data.is_null() || out.is_null() {
         return E_BAD_ARG;
     }
     let st = &mut *iface;
@@ -339,8 +381,6 @@ pub unsafe extern "C" fn wgt_udp_recv(
     o.data = core::ptr::null_mut();
     o.data_len = 0;
 
-    let ip = core::slice::from_raw_parts(src_ip4, 4);
-    let addr = core::net::SocketAddr::from(([ip[0], ip[1], ip[2], ip[3]], src_port));
     let dg = core::slice::from_raw_parts(data, len.max(0) as usize);
 
     match st.inner.receive(addr, dg, ts(now_ms)) {

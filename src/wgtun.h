@@ -49,6 +49,8 @@ i64  wgt_handshake_age_ms(wgt_iface *iface, u32 tid, i64 now_ms);
 i32 wgt_initiate(wgt_iface *iface, u32 tid, i64 now_ms, WgtOut *out);
 i32 wgt_udp_recv(wgt_iface *iface, const u8 *src_ip4, u16 src_port,
                  const u8 *data, i32 len, i64 now_ms, WgtRecv *out);
+i32 wgt_udp_recv6(wgt_iface *iface, const u8 *src_ip6, u16 src_port,
+                  const u8 *data, i32 len, i64 now_ms, WgtRecv *out);
 void wgt_reject(wgt_iface *iface, u64 token);
 i32  wgt_accept(wgt_iface *iface, u32 tid, u64 token, i64 now_ms, WgtOut *out);
 

@@ -303,8 +303,6 @@ static Conf *parse_conf(Arena *a, s8 path)
                 if (!unb64key(val, peer->psk)) die("bad PresharedKey\n");
                 peer->has_psk = true;
             } else if (key == "Endpoint") {
-                if (val.len && val.data[0] == '[')
-                    die("IPv6 endpoints not supported\n");
                 peer->endpoint = copy(a, val);
             } else if (key == "AllowedIPs") {
                 peer->allowed = copy(a, val);
@@ -530,7 +528,8 @@ static b32 wintun_set_addr(u64 luid, u32 ifidx, u32 ip, u32 mask)
 
 struct Peer : PeerCfg {
     i32           tid = 0;
-    sockaddr_in   ep = {};        // current endpoint (0 if unknown)
+    sockaddr_storage ep = {};     // current endpoint (ep_set when valid)
+    b32           ep_set = false;
     s8            ep_host = {};   // configured "host" (for re-resolve)
     b32           up = false;     // established once
     u64           rx = 0, tx = 0;
@@ -547,8 +546,10 @@ struct Tun {
     WTS        wt_sess = 0;
     u64        wt_luid = 0;
     SOCKET     udp;
-    u8         udp_conn;          // udp socket connected to conn_ep
-    sockaddr_in conn_ep;
+    SOCKET     udp6;              // AF_INET6 transport (v6 endpoints)
+    u8         udp_conn;          // conn_sock connected to conn_ep
+    SOCKET     conn_sock;
+    sockaddr_storage conn_ep;
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
     u32        esc_gw, esc_if;    // pre-tunnel default route (endpoint escape)
@@ -605,6 +606,46 @@ static Peer *peer_by_tid(u32 tid)
     return 0;
 }
 
+// sockaddr_storage endpoint helpers (v4 or v6)
+static u16 ep_port(const sockaddr_storage *e)
+{
+    return e->ss_family == AF_INET6 ? ((const sockaddr_in6 *)e)->sin6_port
+                                  : ((const sockaddr_in *)e)->sin_port;
+}
+
+static void ep_set_port(sockaddr_storage *e, u16 nport)
+{
+    if (e->ss_family == AF_INET6) ((sockaddr_in6 *)e)->sin6_port = nport;
+    else                          ((sockaddr_in *)e)->sin_port = nport;
+}
+
+static i32 ep_len(const sockaddr_storage *e)
+{
+    return e->ss_family == AF_INET6 ? sizeof(sockaddr_in6)
+                                  : sizeof(sockaddr_in);
+}
+
+static b32 ep_same(const sockaddr_storage *a, const sockaddr_storage *b)
+{
+    if (a->ss_family != b->ss_family) return false;
+    if (a->ss_family == AF_INET6) {
+        const sockaddr_in6 *x = (const sockaddr_in6 *)a;
+        const sockaddr_in6 *y = (const sockaddr_in6 *)b;
+        return !memcmp(&x->sin6_addr, &y->sin6_addr, 16)
+            && x->sin6_port == y->sin6_port;
+    }
+    const sockaddr_in *x = (const sockaddr_in *)a;
+    const sockaddr_in *y = (const sockaddr_in *)b;
+    return x->sin_addr.s_addr == y->sin_addr.s_addr
+        && x->sin_port == y->sin_port;
+}
+
+// transport socket for an endpoint's family (INVALID_SOCKET if absent)
+static SOCKET ep_sock(const sockaddr_storage *e)
+{
+    return e->ss_family == AF_INET6 ? G.udp6 : G.udp;
+}
+
 static Peer *peer_for_dst(u32 dst)    // longest-prefix match in allowed IPs
 {
     Peer *best = 0;
@@ -653,7 +694,7 @@ enum { UQ = 128 };
 static struct {
     volatile u32 head, tail;
     HANDLE have, room;
-    sockaddr_in dst[UQ];
+    sockaddr_storage dst[UQ];
     u32  len[UQ];
     u8   data[UQ][1600];
 } uq;
@@ -662,14 +703,15 @@ static struct {
 // so a full ring applies backpressure to the producer thread instead of
 // either deadlocking the crypto path or dropping packets in software
 enum { MAXPEND = 8 };
-typedef struct { sockaddr_in dst; u32 len; u8 tap; u8 data[2048]; } PendPkt;
+typedef struct { sockaddr_storage dst; u32 len; u8 tap; u8 data[2048]; } PendPkt;
 typedef struct { PendPkt p[MAXPEND]; i32 n; } PendQ;
-static void pend_put(PendQ *q, const sockaddr_in *to, const u8 *d, u32 n, u8 tap);
+static void pend_put(PendQ *q, const sockaddr_storage *to, const u8 *d,
+                     u32 n, u8 tap);
 static void pend_flush(PendQ *q);
 
 static CRITICAL_SECTION qlock;   // serializes udpq producers (G.lock not held)
 
-static void udpq_push(const sockaddr_in *to, const u8 *d, u32 n)
+static void udpq_push(const sockaddr_storage *to, const u8 *d, u32 n)
 {
     EnterCriticalSection(&qlock);
     u32 t = uq.tail;
@@ -700,9 +742,11 @@ static DWORD WINAPI udpw_thread(void *)
         }
         u32 i = h % UQ;
         u64 t0 = rdtsc();
-        if (G.udp_conn) send(G.udp, (const char *)uq.data[i], uq.len[i], 0);
-        else sendto(G.udp, (const char *)uq.data[i], uq.len[i], 0,
-                    (sockaddr *)&uq.dst[i], sizeof(uq.dst[i]));
+        if (G.udp_conn) send(G.conn_sock, (const char *)uq.data[i],
+                             uq.len[i], 0);
+        else sendto(ep_sock(&uq.dst[i]), (const char *)uq.data[i],
+                    uq.len[i], 0, (sockaddr *)&uq.dst[i],
+                    ep_len(&uq.dst[i]));
         prof_cycles[10] += rdtsc() - t0;
         prof_count[10]++;
         if (uq.tail - h >= UQ) SetEvent(uq.room);   // queue was full
@@ -711,8 +755,8 @@ static DWORD WINAPI udpw_thread(void *)
     return 0;
 }
 
-static void udp_send(Peer *p, const sockaddr_in *to, const u8 *data, i32 len,
-                     PendQ *pq)
+static void udp_send(Peer *p, const sockaddr_storage *to, const u8 *data,
+                     i32 len, PendQ *pq)
 {
     if (len <= (i32)sizeof(uq.data[0])) pend_put(pq, to, data, (u32)len, 0);
     p->tx += len;
@@ -723,7 +767,7 @@ static void drain_events(Peer *p, PendQ *pq)
     for (;;) {
         WgtOut o = {};
         if (wgt_poll_event(G.iface, (u32)p->tid, &o) || !o.kind) break;
-        if ((o.kind == 1 || o.kind == 2) && p->ep.sin_addr.s_addr) {
+        if ((o.kind == 1 || o.kind == 2) && p->ep_set) {
             udp_send(p, &p->ep, o.data, o.data_len, pq);
         }
         if (o.kind == 3) {
@@ -738,7 +782,7 @@ static void drain_events(Peer *p, PendQ *pq)
             p->up = false;
             WgtOut kick = {};
             wgt_initiate(G.iface, (u32)p->tid, now_ms(), &kick);
-            if (kick.kind == 1 && p->ep.sin_addr.s_addr)
+            if (kick.kind == 1 && p->ep_set)
                 udp_send(p, &p->ep, kick.data, kick.data_len, pq);
             if (kick.data) wgt_buf_free(kick.data, kick.data_len);
         }
@@ -776,7 +820,8 @@ static void tapq_push(const u8 *d, u32 n)
     LeaveCriticalSection(&qlock);
 }
 
-static void pend_put(PendQ *q, const sockaddr_in *to, const u8 *d, u32 n, u8 tap)
+static void pend_put(PendQ *q, const sockaddr_storage *to, const u8 *d,
+                     u32 n, u8 tap)
 {
     if (q->n == MAXPEND || n > sizeof(q->p[0].data)) { prof_count[14]++; return; }
     PendPkt *p = q->p + q->n++;
@@ -892,7 +937,7 @@ static void ingest_ip(const u8 *buf, u32 n, PendQ *pend)
     EnterCriticalSection(&G.lock);
     prof_cycles[6] += rdtsc() - t0;
     t0 = rdtsc();
-    if (p && p->ep.sin_addr.s_addr) {
+    if (p && p->ep_set) {
         WgtOut o = {};
         i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(),
                                  buf, (i32)n, &o);
@@ -912,27 +957,30 @@ static void ingest_ip(const u8 *buf, u32 n, PendQ *pend)
 // to the connected endpoint)
 static void udp_connect(Peer *p)
 {
-    if (G.npeers != 1 || !p->ep.sin_addr.s_addr) return;
-    if (!G.udp_conn
-        || G.conn_ep.sin_addr.s_addr != p->ep.sin_addr.s_addr
-        || G.conn_ep.sin_port != p->ep.sin_port) {
-        if (!connect(G.udp, (sockaddr *)&p->ep, sizeof(p->ep))) {
+    if (G.npeers != 1 || !p->ep_set) return;
+    SOCKET s = ep_sock(&p->ep);
+    if (s == INVALID_SOCKET) return;
+    if (!G.udp_conn || !ep_same(&G.conn_ep, &p->ep)) {
+        if (!connect(s, (sockaddr *)&p->ep, ep_len(&p->ep))) {
             G.conn_ep = p->ep;
+            G.conn_sock = s;
             G.udp_conn = 1;
         }
     }
 }
 
-// UDP reader: datagram -> sanstun -> action
-static DWORD WINAPI udp_thread(void *)
+// UDP reader: datagram -> sanstun -> action (arg = SOCKET, one loop per
+// family — v6 endpoints get their own AF_INET6 socket + loop)
+static DWORD WINAPI udp_loop(void *arg)
 {
+    SOCKET udp = (SOCKET)(uptr)arg;
     static PendQ pend;
     u8 buf[2048];
-    sockaddr_in from;
+    sockaddr_storage from;
     for (;;) {
         i32 flen = sizeof(from);
         u64 t0 = rdtsc();
-        i32 n = recvfrom(G.udp, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &flen);
+        i32 n = recvfrom(udp, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &flen);
         prof_cycles[0] += rdtsc() - t0;
         if (n <= 0) continue;
         prof_count[0]++;
@@ -942,8 +990,16 @@ static DWORD WINAPI udp_thread(void *)
         t0 = rdtsc();
         i64 now = now_ms();
         WgtRecv r = {};
-        i32 rc = wgt_udp_recv(G.iface, (u8 *)&from.sin_addr.s_addr,
-                              ntohs(from.sin_port), buf, n, now, &r);
+        i32 rc;
+        if (from.ss_family == AF_INET6) {
+            sockaddr_in6 *f6 = (sockaddr_in6 *)&from;
+            rc = wgt_udp_recv6(G.iface, (u8 *)&f6->sin6_addr,
+                               ntohs(f6->sin6_port), buf, n, now, &r);
+        } else {
+            sockaddr_in *f4 = (sockaddr_in *)&from;
+            rc = wgt_udp_recv(G.iface, (u8 *)&f4->sin_addr.s_addr,
+                              ntohs(f4->sin_port), buf, n, now, &r);
+        }
         prof_cycles[2] += rdtsc() - t0;
         t0 = rdtsc();
         if (!rc && r.kind == 5) {
@@ -957,9 +1013,9 @@ static DWORD WINAPI udp_thread(void *)
                 i32 ac = wgt_accept(G.iface, (u32)p->tid, r.token, now, &o);
                 if (!ac) {
                     // endpoint may now be trusted to have moved here
-                    if (p->ep.sin_addr.s_addr != from.sin_addr.s_addr
-                        || p->ep.sin_port != from.sin_port) {
+                    if (!ep_same(&p->ep, &from)) {
                         p->ep = from;
+                        p->ep_set = true;
                         udp_connect(p);
                     }
                     p->rx += n;
@@ -1085,13 +1141,22 @@ static void uapi_dump(bufout *b)
         print(b, "public_key=");
         print(b, b64key(perm, p->pub));
         print(b, "\nendpoint=");
-        if (p->ep.sin_addr.s_addr) {
-            u32 a = ntohl(p->ep.sin_addr.s_addr);
+        if (p->ep_set && p->ep.ss_family == AF_INET6) {
+            sockaddr_in6 *e6 = (sockaddr_in6 *)&p->ep;
+            char a6[64];
+            fmt6((u8 *)&e6->sin6_addr, a6);
+            print(b, "[");
+            print(b, a6);
+            print(b, "]:");
+            print(b, (i64)ntohs(e6->sin6_port));
+        } else if (p->ep_set) {
+            sockaddr_in *e4 = (sockaddr_in *)&p->ep;
+            u32 a = ntohl(e4->sin_addr.s_addr);
             print(b, (i64)(a >> 24)); print(b, ".");
             print(b, (i64)(a >> 16 & 255)); print(b, ".");
             print(b, (i64)(a >> 8 & 255)); print(b, ".");
             print(b, (i64)(a & 255)); print(b, ":");
-            print(b, (i64)ntohs(p->ep.sin_port));
+            print(b, (i64)ntohs(e4->sin_port));
         } else {
             print(b, "(none)");
         }
@@ -1482,10 +1547,11 @@ static DWORD WINAPI route_thread(void *)
         }
         for (i32 i = 0; i < G.conf->npeers; i++) {
             Peer *p = G.peers + i;
-            u32 eph = ntohl(p->ep.sin_addr.s_addr);
+            u32 eph = p->ep.ss_family == AF_INET
+                    ? ntohl(((sockaddr_in *)&p->ep)->sin_addr.s_addr) : 0;
             if (eph && (eph >> 24) != 127 && G.esc_gw) {   // no /32 for loopback
                 MIB_IPFORWARDROW r;
-                escape_row(&p->ep, &r);
+                escape_row((sockaddr_in *)&p->ep, &r);
                 DWORD gle = CreateIpForwardEntry(&r);
                 if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
                     allok = 0;
@@ -1624,28 +1690,69 @@ static i32 cmd_run(Conf *c)
     for (i32 i = 0; i < c->npeers; i++) {
         (PeerCfg &)G.peers[i] = c->peers[i];
         Peer *p = G.peers + i;
-        p->ep.sin_family = AF_INET;
         if (p->endpoint.len) {
-            // split host:port, resolve
-            size colon = p->endpoint.len;
-            while (colon && p->endpoint.data[colon - 1] != ':') colon--;
-            s8 host = {p->endpoint.data, colon ? colon - 1 : 0};
-            s8 port = colon ? s8{p->endpoint.data + colon, p->endpoint.len - colon} : s8{};
+            // split host:port — "[v6]:port" or "host[:port]" — resolve
+            s8 host, port;
+            if (p->endpoint.data[0] == '[') {
+                size rb = 0;
+                while (rb < p->endpoint.len && p->endpoint.data[rb] != ']')
+                    rb++;
+                host = s8{p->endpoint.data + 1, rb ? rb - 1 : 0};
+                port = rb + 1 < p->endpoint.len
+                     ? s8{p->endpoint.data + rb + 2, p->endpoint.len - rb - 2}
+                     : s8{};
+            } else {
+                size colon = p->endpoint.len;
+                while (colon && p->endpoint.data[colon - 1] != ':') colon--;
+                host = s8{p->endpoint.data, colon ? colon - 1 : 0};
+                port = colon ? s8{p->endpoint.data + colon,
+                                  p->endpoint.len - colon}
+                             : s8{};
+            }
             p->ep_host = host;
             addrinfo *ai = 0;
             u8 hbuf[128];
-            if (host.len < sizeof(hbuf)) {
+            if (host.len && host.len < sizeof(hbuf)) {
                 memcpy(hbuf, host.data, host.len);
                 hbuf[host.len] = 0;
                 if (!getaddrinfo((char *)hbuf, 0, 0, &ai) && ai) {
-                    p->ep = *(sockaddr_in *)ai->ai_addr;
+                    for (addrinfo *it = ai; it; it = it->ai_next) {
+                        if (it->ai_family != AF_INET
+                            && it->ai_family != AF_INET6) continue;
+                        memcpy(&p->ep, it->ai_addr, (size)it->ai_addrlen);
+                        p->ep_set = true;
+                        break;
+                    }
                     freeaddrinfo(ai);
                 }
             }
             i64 pv;
-            if (parse_int(port, &pv)) p->ep.sin_port = htons((u16)pv);
+            if (parse_int(port, &pv)) ep_set_port(&p->ep, htons((u16)pv));
         }
     }
+    // AF_INET6 transport when any peer resolved to a v6 endpoint; the v6
+    // stack may still be installing on XP, so retry past the netsh call
+    G.udp6 = INVALID_SOCKET;
+    for (i32 i = 0; i < G.npeers; i++) {
+        if (G.peers[i].ep.ss_family != AF_INET6) continue;
+        for (i32 k = 0; k < 4 && G.udp6 == INVALID_SOCKET; k++) {
+            G.udp6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+            if (G.udp6 == INVALID_SOCKET) { netsh6("install"); Sleep(500); }
+        }
+        if (G.udp6 == INVALID_SOCKET)
+            die("IPv6 endpoint but no IPv6 stack\n");
+        DWORD b = FALSE, ret = 0;
+        WSAIoctl(G.udp6, SIO_UDP_CONNRESET, &b, sizeof(b), 0, 0, &ret, 0, 0);
+        i32 sbuf = 256 << 10;
+        setsockopt(G.udp6, SOL_SOCKET, SO_RCVBUF, (const char *)&sbuf, 4);
+        setsockopt(G.udp6, SOL_SOCKET, SO_SNDBUF, (const char *)&sbuf, 4);
+        sockaddr_in6 b6 = {};
+        b6.sin6_family = AF_INET6;
+        b6.sin6_port = htons((u16)c->listen);
+        bind(G.udp6, (sockaddr *)&b6, sizeof(b6));
+        break;
+    }
+
     for (i32 i = 0; i < G.npeers; i++) {
         Peer *p = G.peers + i;
         p->tid = wgt_tunnel_new(G.iface, p->pub, p->has_psk ? p->psk : 0,
@@ -1662,7 +1769,7 @@ static i32 cmd_run(Conf *c)
         static PendQ pend;
         for (i32 i = 0; i < G.npeers; i++) {
             Peer *p = G.peers + i;
-            if (!p->ep.sin_addr.s_addr) continue;
+            if (!p->ep_set) continue;
             udp_connect(p);
             WgtOut o = {};
             wgt_initiate(G.iface, (u32)p->tid, now_ms(), &o);
@@ -1680,13 +1787,15 @@ static i32 cmd_run(Conf *c)
     }
 
     tlog("tunnel up\n");
-    HANDLE t1 = CreateThread(0, 0, udp_thread, 0, 0, 0);
+    HANDLE t1 = CreateThread(0, 0, udp_loop, (void *)(uptr)G.udp, 0, 0);
     HANDLE t2 = CreateThread(0, 0, G.wt_sess ? wintun_thread : tap_thread, 0, 0, 0);
     HANDLE t3 = CreateThread(0, 0, timer_thread, 0, 0, 0);
     HANDLE t4 = CreateThread(0, 0, pipe_thread, 0, 0, 0);
     HANDLE t5 = CreateThread(0, 0, tapw_thread, 0, 0, 0);
     HANDLE t6 = CreateThread(0, 0, udpw_thread, 0, 0, 0);
     HANDLE t7 = CreateThread(0, 0, route_thread, 0, 0, 0);
+    HANDLE t8 = G.udp6 != INVALID_SOCKET
+              ? CreateThread(0, 0, udp_loop, (void *)(uptr)G.udp6, 0, 0) : 0;
     WaitForSingleObject(G.quit, INFINITE);
     if (t1) TerminateThread(t1, 0);
     if (t2) TerminateThread(t2, 0);
@@ -1694,13 +1803,16 @@ static i32 cmd_run(Conf *c)
     if (t4) TerminateThread(t4, 0);
     if (t5) TerminateThread(t5, 0);
     if (t6) TerminateThread(t6, 0);
+    if (t8) TerminateThread(t8, 0);
     // remove routes
     if (G.if_index) {
         for (i32 i = 0; i < c->npeers; i++) {
-            u32 eph = ntohl(G.peers[i].ep.sin_addr.s_addr);
+            u32 eph = G.peers[i].ep.ss_family == AF_INET
+                    ? ntohl(((sockaddr_in *)&G.peers[i].ep)->sin_addr.s_addr)
+                    : 0;
             if (eph && (eph >> 24) != 127 && G.esc_gw) {
                 MIB_IPFORWARDROW r;
-                escape_row(&G.peers[i].ep, &r);
+                escape_row((sockaddr_in *)&G.peers[i].ep, &r);
                 DeleteIpForwardEntry(&r);
             }
             for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
