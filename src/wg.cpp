@@ -438,6 +438,7 @@ struct Tun {
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
     u32        esc_gw, esc_if;    // pre-tunnel default route (endpoint escape)
+    u32        esc_ip, esc_mask;  // escape interface's own addr/subnet
     s8         guid;              // adapter NetCfgInstanceId
     HANDLE     quit;              // event: set to stop
     u64        tsc_per_ms;        // calibrated rdtsc rate
@@ -1118,6 +1119,21 @@ static void find_escape()
             G.esc_if = r->dwForwardIfIndex;
         }
     }
+    if (!G.esc_gw) return;
+    // the escape interface's own address: needed to tell on-link
+    // endpoints (which must go direct, not via the gateway)
+    DWORD alen = 0;
+    GetIpAddrTable(0, &alen, FALSE);
+    MIB_IPADDRTABLE *atab =
+        (MIB_IPADDRTABLE *)alloc<MIB_IPADDRROW>(perm, alen / sizeof(MIB_IPADDRROW) + 1);
+    if (GetIpAddrTable(atab, &alen, FALSE)) return;
+    for (DWORD i = 0; i < atab->dwNumEntries; i++) {
+        MIB_IPADDRROW *a = atab->table + i;
+        if (a->dwIndex != G.esc_if) continue;
+        G.esc_ip = ntohl(a->dwAddr);
+        G.esc_mask = ntohl(a->dwMask);
+        break;
+    }
 }
 
 static void escape_row(const sockaddr_in *ep, MIB_IPFORWARDROW *r)
@@ -1125,11 +1141,19 @@ static void escape_row(const sockaddr_in *ep, MIB_IPFORWARDROW *r)
     memset(r, 0, sizeof(*r));
     r->dwForwardDest = ep->sin_addr.s_addr;   // already network order
     r->dwForwardMask = 0xffffffffu;
-    r->dwForwardNextHop = G.esc_gw;
     r->dwForwardIfIndex = G.esc_if;
-    r->dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
     r->dwForwardProto = MIB_IPPROTO_NETMGMT;
     r->dwForwardMetric1 = 1;
+    // an endpoint on the escape interface's own subnet goes direct:
+    // routing it via the gateway hairpins bulk TCP into a dead end
+    u32 eph = ntohl(ep->sin_addr.s_addr);
+    if (G.esc_ip && (eph & G.esc_mask) == (G.esc_ip & G.esc_mask)) {
+        r->dwForwardNextHop = htonl(G.esc_ip);
+        r->dwForwardType = MIB_IPROUTE_TYPE_DIRECT;
+    } else {
+        r->dwForwardNextHop = G.esc_gw;
+        r->dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
+    }
 }
 
 // install a route per allowed cidr via the link's remote end, retrying
