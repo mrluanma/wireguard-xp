@@ -1859,7 +1859,11 @@ static i32 cmd_run(Conf *c)
         DWORD b = FALSE, ret = 0;
         WSAIoctl(udp, SIO_UDP_CONNRESET, &b, sizeof(b), 0, 0, &ret, 0, 0);
     }
-    i32 sbuf = 256 << 10;
+    // a VPN transport socket bursts hard: 256KB holds ~180 datagrams,
+    // one scheduler slice against a line-rate flood and the peer's
+    // window of packets is dropped wholesale (CI loopback test showed
+    // ~1% delivery under a 28MB blast)
+    i32 sbuf = 4 << 20;
     setsockopt(udp, SOL_SOCKET, SO_RCVBUF, (const char *)&sbuf, 4);
     setsockopt(udp, SOL_SOCKET, SO_SNDBUF, (const char *)&sbuf, 4);
     sockaddr_in bind_addr = {};
@@ -1936,7 +1940,7 @@ static i32 cmd_run(Conf *c)
             die("IPv6 endpoint but no IPv6 stack\n");
         DWORD b = FALSE, ret = 0;
         WSAIoctl(G.udp6, SIO_UDP_CONNRESET, &b, sizeof(b), 0, 0, &ret, 0, 0);
-        i32 sbuf = 256 << 10;
+        i32 sbuf = 4 << 20;
         setsockopt(G.udp6, SOL_SOCKET, SO_RCVBUF, (const char *)&sbuf, 4);
         setsockopt(G.udp6, SOL_SOCKET, SO_SNDBUF, (const char *)&sbuf, 4);
         sockaddr_in6 b6 = {};
