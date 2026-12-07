@@ -80,6 +80,7 @@ static b32 unb64key(s8 s, u8 *o)
 // config (wg-quick INI subset)
 
 struct Cidr { u32 ip, mask; };
+struct Cidr6 { u8 net[16], plen; };   // plen 0 = no entry; mask = /plen
 
 struct PeerCfg {
     u8   pub[32], psk[32];
@@ -89,6 +90,8 @@ struct PeerCfg {
     u32  keepalive = 0;
     Cidr cidrs[8];
     i32  ncidrs = 0;
+    Cidr6 cidrs6[8];
+    i32  ncidrs6 = 0;
 };
 
 struct Conf {
@@ -96,6 +99,8 @@ struct Conf {
     u8      priv[32];
     u32     listen = 0;
     u32     ip = 0, mask = 0;
+    u8      ip6[16];              // tunnel v6 address; plen6==0 -> none
+    u8      plen6 = 0;
     s8      dns = {};
     u32     adapter = 0;    // nth tap0901/tap0801 adapter (extension)
     PeerCfg peers[8];
@@ -129,6 +134,95 @@ static u32 parse_ipv4(s8 s, u32 *mask)   // "a.b.c.d[/n]" -> host order; mask de
         }
     }
     return v;
+}
+
+// "h:h:...::/plen" -> 16-byte network + prefix len (plen=-1 -> /128,
+// mask bits left of plen zeroed). Returns plen6 in *plen, net in n;
+// -1 on parse failure.
+static i32 parse_ipv6(s8 s, u8 *n)
+{
+    memset(n, 0, 16);
+    u16 grp[9] = {};              // 8 groups + tail marker
+    i32 ng = 0, dbl = -1;         // dbl = index where "::" spliced
+    size i = 0, len = s.len;
+    // strip /plen
+    size slash = len;
+    i64 plen = 128;
+    for (size k = 0; k < len; k++) {
+        if (s.data[k] == '/') { slash = k; break; }
+    }
+    if (slash < len) {
+        size k = slash + 1;
+        while (k < len && s.data[k] >= '0' && s.data[k] <= '9') k++;
+        if (!parse_int(s8{s.data + slash + 1, k - slash - 1}, &plen)
+            || plen < 0 || plen > 128) return -1;
+    }
+    while (i < slash) {
+        if (s.data[i] == ':') {
+            if (dbl >= 0 || i + 1 >= slash || s.data[i + 1] != ':')
+                return -1;                      // stray ":" or 2nd "::"
+            dbl = ng; i += 2; continue;
+        }
+        if (ng == 9) return -1;
+        size j = i;
+        u32 v = 0, filled = 0;
+        while (j < slash && s.data[j] != ':') {
+            i32 c = s.data[j++];
+            i32 d = (c - '0') < 10 ? c - '0'
+                  : ((c | 32) - 'a') < 6 ? (c | 32) - 'a' + 10 : -1;
+            if (d < 0) {
+                if (c == '.') {   // trailing a.b.c.d (v4-mapped)
+                    u32 m;
+                    u32 v4 = parse_ipv4(s8{s.data + i, slash - i}, &m);
+                    if (!v4 || ng > 6) return -1;
+                    grp[ng++] = (u16)(v4 >> 16);
+                    grp[ng++] = (u16)v4;
+                    filled = 1;
+                    break;
+                }
+                return -1;
+            }
+            v = v * 16 + (u32)d;
+            if (v > 0xffff) return -1;
+        }
+        if (!filled) grp[ng++] = (u16)v;
+        if (j >= slash) { i = j; break; }
+        // at a separator ':'; "::" only when the next char is ':' too
+        if (j + 1 < slash && s.data[j + 1] == ':') {
+            if (dbl >= 0) return -1;
+            dbl = ng; i = j + 2;
+        } else {
+            i = j + 1;
+            if (i == slash) return -1;          // dangling ":"
+        }
+    }
+    if (i != slash) return -1;
+    if (dbl < 0 && ng != 8) return -1;
+    // splice "::" gap
+    if (dbl >= 0) {
+        i32 tail = ng - dbl;
+        memmove(grp + 8 - tail, grp + dbl, (size)tail * 2);
+        for (i32 k = dbl; k < 8 - tail; k++) grp[k] = 0;
+        ng = 8;
+    }
+    for (i32 k = 0; k < 8; k++) { n[2*k] = (u8)(grp[k] >> 8); n[2*k+1] = (u8)grp[k]; }
+    // zero bits right of plen, leave plen for caller in n[16..] convention:
+    i32 b = (i32)plen;
+    for (i32 bit = b; bit < 128; bit++) n[bit >> 3] &= (u8)~(0x80 >> (bit & 7));
+    return (i32)plen;
+}
+
+// uncompressed "xxxx:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx" for netsh
+static void fmt6(const u8 *n, char *out)
+{
+    static const char h[] = "0123456789abcdef";
+    for (i32 g = 0; g < 8; g++) {
+        u32 v = (u32)(n[2*g] << 8) | n[2*g + 1];
+        *out++ = h[(v >> 12) & 15]; *out++ = h[(v >> 8) & 15];
+        *out++ = h[(v >> 4) & 15];  *out++ = h[v & 15];
+        if (g < 7) *out++ = ':';
+    }
+    *out = 0;
 }
 
 static s8 csv_next(s8 *cursor)
@@ -182,11 +276,19 @@ static Conf *parse_conf(Arena *a, s8 path)
             } else if (key == "Address") {
                 s8 cur = val;
                 for (s8 t = csv_next(&cur); t.len; t = csv_next(&cur)) {
-                    if (t.len > 3 && (t.data[0] - '0') < 10) {   // first ipv4 cidr
-                        if (!c->ip) c->ip = parse_ipv4(t, &c->mask);
+                    b32 v6 = false;
+                    for (size k = 0; k < t.len; k++)
+                        if (t.data[k] == ':') { v6 = true; break; }
+                    if (v6) {
+                        if (!c->plen6) {
+                            i32 p6 = parse_ipv6(t, c->ip6);
+                            if (p6 >= 0) c->plen6 = (u8)p6;
+                        }
+                    } else if (!c->ip) {
+                        c->ip = parse_ipv4(t, &c->mask);
                     }
                 }
-                if (!c->ip) die("no IPv4 Address\n");
+                if (!c->ip && !c->plen6) die("no Address\n");
             } else if (key == "ListenPort") {
                 i64 v; if (parse_int(val, &v)) c->listen = (u32)v;
             } else if (key == "DNS") {
@@ -201,16 +303,28 @@ static Conf *parse_conf(Arena *a, s8 path)
                 if (!unb64key(val, peer->psk)) die("bad PresharedKey\n");
                 peer->has_psk = true;
             } else if (key == "Endpoint") {
+                if (val.len && val.data[0] == '[')
+                    die("IPv6 endpoints not supported\n");
                 peer->endpoint = copy(a, val);
             } else if (key == "AllowedIPs") {
                 peer->allowed = copy(a, val);
                 s8 cur = val;
-                for (s8 t = csv_next(&cur); t.len && peer->ncidrs < countof(peer->cidrs);
-                     t = csv_next(&cur)) {
-                    Cidr *cd = peer->cidrs + peer->ncidrs;
-                    cd->ip = parse_ipv4(t, &cd->mask);
-                    cd->ip &= cd->mask;
-                    peer->ncidrs++;
+                for (s8 t = csv_next(&cur); t.len; t = csv_next(&cur)) {
+                    b32 v6 = false;
+                    for (size k = 0; k < t.len; k++)
+                        if (t.data[k] == ':') { v6 = true; break; }
+                    if (v6) {
+                        if (peer->ncidrs6 < countof(peer->cidrs6)) {
+                            Cidr6 *c6 = peer->cidrs6 + peer->ncidrs6;
+                            i32 p6 = parse_ipv6(t, c6->net);
+                            if (p6 >= 0) { c6->plen = (u8)p6; peer->ncidrs6++; }
+                        }
+                    } else if (peer->ncidrs < countof(peer->cidrs)) {
+                        Cidr *cd = peer->cidrs + peer->ncidrs;
+                        cd->ip = parse_ipv4(t, &cd->mask);
+                        cd->ip &= cd->mask;
+                        peer->ncidrs++;
+                    }
                 }
             } else if (key == "PersistentKeepalive") {
                 i64 v; if (parse_int(val, &v) && v > 0 && v < 65536)
@@ -440,6 +554,8 @@ struct Tun {
     u32        esc_gw, esc_if;    // pre-tunnel default route (endpoint escape)
     u32        esc_ip, esc_mask;  // escape interface's own addr/subnet
     s8         guid;              // adapter NetCfgInstanceId
+    s8         ifname;            // "Local Area Connection N" (netsh v6)
+    b32        v6ready;           // v6 stack up + address assigned
     HANDLE     quit;              // event: set to stop
     u64        tsc_per_ms;        // calibrated rdtsc rate
     CRITICAL_SECTION lock;
@@ -500,6 +616,24 @@ static Peer *peer_for_dst(u32 dst)    // longest-prefix match in allowed IPs
                 best = G.peers + i;
                 bestmask = cd->mask;
             }
+        }
+    return best;
+}
+
+static Peer *peer_for_dst6(const u8 *dst)   // v6 longest-prefix, net-order dst
+{
+    Peer *best = 0;
+    i32 bestplen = -1;
+    for (i32 i = 0; i < G.npeers; i++)
+        for (i32 c = 0; c < G.peers[i].ncidrs6; c++) {
+            Cidr6 *cd = G.peers[i].cidrs6 + c;
+            if (cd->plen <= bestplen) continue;
+            i32 bit = 0;
+            for (; bit < cd->plen; bit++) {
+                i32 m = 0x80 >> (bit & 7);
+                if ((dst[bit >> 3] & m) != (cd->net[bit >> 3] & m)) break;
+            }
+            if (bit == cd->plen) { best = G.peers + i; bestplen = cd->plen; }
         }
     return best;
 }
@@ -622,13 +756,16 @@ static struct {
     u8   data[TQ][2048];
 } tq;
 
-// single producer (udp_thread): no lock needed here
+// producers: udp_thread (decrypted packets) and the tap reader (ND
+// advertisements) — serialized on qlock like udpq_push
 static void tapq_push(const u8 *d, u32 n)
 {
+    EnterCriticalSection(&qlock);
     u32 t = tq.tail;
     while (t - tq.head >= TQ) {
         if (WaitForSingleObject(tq.room, 250) == WAIT_TIMEOUT) {
             prof_count[12]++;               // writer stalled: drop
+            LeaveCriticalSection(&qlock);
             return;
         }
     }
@@ -636,6 +773,7 @@ static void tapq_push(const u8 *d, u32 n)
     tq.len[t % TQ] = n;
     tq.tail = t + 1;
     if (t - tq.head == 0) SetEvent(tq.have);
+    LeaveCriticalSection(&qlock);
 }
 
 static void pend_put(PendQ *q, const sockaddr_in *to, const u8 *d, u32 n, u8 tap)
@@ -688,18 +826,72 @@ static DWORD WINAPI tapw_thread(void *)
     return 0;
 }
 
-// one IPv4 packet off the tunnel device -> encrypt -> UDP (shared by the
-// tap and wintun readers)
+// internet checksum accumulator (RFC 1071)
+static u32 cksum_add(u32 s, const u8 *d, u32 n)
+{
+    for (u32 i = 0; i + 1 < n; i += 2) s += ((u32)d[i] << 8) + d[i + 1];
+    if (n & 1) s += (u32)d[n - 1] << 8;
+    return s;
+}
+
+// answer an ICMPv6 neighbor solicitation ourselves: XP's stack does ND
+// even on the point-to-point TAP, so the remote end never sees packets
+// until a neighbor entry exists (wireguard-nt's driver does the same)
+static void nd_advertise(const u8 *ns, u32 n)
+{
+    if (n < 40 + 24) return;
+    static const u8 zero[16] = {};
+    if (!memcmp(ns + 8, zero, 16)) return;      // src :: = DAD probe
+    const u8 *target = ns + 40 + 8;
+    u8 na[72];
+    memset(na, 0, sizeof(na));
+    na[0] = 0x60; na[6] = 58; na[7] = 255;    // v6, icmpv6, hop 255
+    memcpy(na + 8, target, 16);               // src = solicited target
+    memcpy(na + 24, ns + 8, 16);              // dst = NS source
+    na[4] = 0; na[5] = 32;                    // payload len
+    u8 *ic = na + 40;
+    ic[0] = 136;                              // neighbor advertisement
+    ic[4] = 0x60;                             // flags: solicited|override
+    memcpy(ic + 8, target, 16);
+    ic[24] = 2; ic[25] = 1;                   // opt: target link-layer addr
+    memcpy(ic + 26, "\x02\x77\x67\x78\x70\x6e", 6);   // fake local MAC
+    u32 s = 0;
+    u8 ph[8] = {0, 0, 0, 32, 0, 0, 0, 58};    // ulp len + nexthdr
+    s = cksum_add(s, na + 8, 32);             // pseudo hdr: src, dst
+    s = cksum_add(s, ph, 8);
+    s = cksum_add(s, ic, 32);
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    u16 c = (u16)~s;
+    ic[2] = (u8)(c >> 8); ic[3] = (u8)c;
+    tapq_push(na, sizeof(na));
+}
+
+// one IPv4/IPv6 packet off the tunnel device -> encrypt -> UDP (shared by
+// the tap and wintun readers)
 static void ingest_ip(const u8 *buf, u32 n, PendQ *pend)
 {
-    if (n < 20 || (buf[0] >> 4) != 4) return;
+    u8 v = buf[0] >> 4;
+    if (n < 20 || (v != 4 && v != 6)) return;
     prof_count[5]++;
-    u32 dst = ntohl(*(const u32 *)(buf + 16));
+    Peer *p;
+    if (v == 4) {
+        p = peer_for_dst(ntohl(*(const u32 *)(buf + 16)));
+    } else {
+        if (n < 40) return;
+        const u8 *dst = buf + 24;
+        if (dst[0] == 0xff) {                 // multicast
+            // ff02::1:ffxx:xxxx + icmpv6 NS -> answer ND ourselves
+            if (buf[6] == 58 && n >= 40 + 24 && (dst[1] & 15) == 2
+                && dst[11] == 1 && dst[12] == 0xff && buf[40] == 135)
+                nd_advertise(buf, n);
+            return;
+        }
+        p = peer_for_dst6(dst);
+    }
     u64 t0 = rdtsc();
     EnterCriticalSection(&G.lock);
     prof_cycles[6] += rdtsc() - t0;
     t0 = rdtsc();
-    Peer *p = peer_for_dst(dst);
     if (p && p->ep.sin_addr.s_addr) {
         WgtOut o = {};
         i32 rc = wgt_encapsulate(G.iface, (u32)p->tid, now_ms(),
@@ -1079,6 +1271,99 @@ static u32 adapter_ready(s8 guid)
     return 0;
 }
 
+// adapter's connection name ("Local Area Connection N") — XP has no v6
+// route/address APIs in iphlpapi, so everything v6 goes through netsh,
+// which keys interfaces by this name rather than the NetCfgInstanceId
+static s8 if_name(Arena *a, s8 guid)
+{
+    static const wchar_t pre[] =
+        L"SYSTEM\\CurrentControlSet\\Control\\Network\\"
+        L"{4D36E972-E325-11CE-BFC1-08002BE10318}\\";
+    static const wchar_t suf[] = L"\\Connection";
+    wchar_t path[160], *w = path;
+    for (i32 i = 0; pre[i]; i++) *w++ = pre[i];
+    wchar_t *gw = towide(a, guid);
+    for (i32 i = 0; gw[i]; i++) *w++ = gw[i];
+    for (i32 i = 0; suf[i]; i++) *w++ = suf[i];
+    *w = 0;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &k)) return {};
+    wchar_t name[128];
+    DWORD len = sizeof(name), ty;
+    LONG r = RegQueryValueExW(k, L"Name", 0, &ty, (LPBYTE)name, &len);
+    RegCloseKey(k);
+    if (r || ty != REG_SZ || len < 4) return {};
+    return fromwide(a, name, len / 2 - 1);
+}
+
+// netsh interface ipv6 <args> — spawn and wait; returns exit code
+static i32 netsh6(const char *args)
+{
+    char cmd[512];
+    i32 l = 0;
+    const char *p = "netsh.exe interface ipv6 ";
+    while (*p && l < 500) cmd[l++] = *p++;
+    while (*args && l < 500) cmd[l++] = *args++;
+    cmd[l] = 0;
+    STARTUPINFOA si = {}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessA(0, cmd, 0, 0, FALSE, CREATE_NO_WINDOW,
+                        0, 0, &si, &pi))
+        return -1;
+    WaitForSingleObject(pi.hProcess, 30000);
+    DWORD rc = 1;
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return (i32)rc;
+}
+
+// assign/remove the conf's v6 address on the adapter by friendly name;
+// returns netsh's exit code (nonzero also covers "stack not installed",
+// which the caller treats as the install trigger)
+static i32 set_v6_addr(s8 name, const u8 *ip6, b32 add)
+{
+    char cmd[256], a6[64];
+    fmt6(ip6, a6);
+    i32 l = 0;
+    const char *p = add ? "add address \"" : "delete address \"";
+    while (*p) cmd[l++] = *p++;
+    for (size i = 0; i < name.len; i++) cmd[l++] = (char)name.data[i];
+    cmd[l++] = '"'; cmd[l++] = ' ';
+    for (const char *s = a6; *s; s++) cmd[l++] = *s;
+    cmd[l] = 0;
+    return netsh6(cmd);
+}
+
+// add/del an on-link v6 route on the adapter. Every cidr shorter than
+// /128 installs as its two (plen+1) halves: strictly-longer prefixes are
+// the only reliable way to outrank same-length RA-learned (RIO) routes
+// on the LAN interface — and a /0 likewise becomes ::/1 + 8000::/1.
+static void v6_route(s8 name, const u8 *net, u8 plen, b32 add)
+{
+    u8 m[16];
+    i32 n = plen == 128 ? 1 : 2;
+    for (i32 i = 0; i < n; i++) {
+        u8 p = plen == 128 ? 128 : (u8)(plen + 1);
+        memcpy(m, net, 16);
+        if (i) m[plen >> 3] |= (u8)(0x80 >> (plen & 7));
+        char cmd[256], a6[64];
+        fmt6(m, a6);
+        i32 l = 0;
+        const char *pr = add ? "add route " : "delete route ";
+        while (*pr) cmd[l++] = *pr++;
+        for (const char *s = a6; *s; s++) cmd[l++] = *s;
+        cmd[l++] = '/';
+        if (p >= 100) cmd[l++] = (char)('0' + p / 100);
+        if (p >= 10)  cmd[l++] = (char)('0' + (p / 10) % 10);
+        cmd[l++] = (char)('0' + p % 10);
+        cmd[l++] = ' '; cmd[l++] = '"';
+        for (size i2 = 0; i2 < name.len; i2++) cmd[l++] = (char)name.data[i2];
+        cmd[l++] = '"'; cmd[l] = 0;
+        netsh6(cmd);
+    }
+}
+
 // forward rows for one allowed cidr; a /0 expands into the two /1 halves
 // so a /32 endpoint exception still outranks it
 static i32 cidr_rows(const Cidr *cd, MIB_IPFORWARDROW *rows, u32 nexthop, u32 ifidx)
@@ -1168,6 +1453,33 @@ static DWORD WINAPI route_thread(void *)
         if (!idx) continue;
         G.if_index = idx;
         i32 allok = 1;
+        if (G.conf->plen6 && !G.v6ready) {
+            EnterCriticalSection(&G.lock);
+            if (!G.ifname.len) G.ifname = if_name(perm, G.guid);
+            LeaveCriticalSection(&G.lock);
+            // the add itself is the probe: XP ships v6 uninstalled, so a
+            // failure triggers `install` (no-op when present) and the
+            // retry loop converges once the stack binds to the adapter
+            i32 rc = G.ifname.len ? set_v6_addr(G.ifname, G.conf->ip6, true)
+                                  : -1;
+            if (!rc) {
+                G.v6ready = true;
+            } else {
+                netsh6("install");
+                static b32 logged;
+                if (!logged) {
+                    logged = true;
+                    u8 mem[128]; bufout b = {};
+                    b.buf = mem; b.cap = sizeof(mem);
+                    print(&b, "v6 addr on \"");
+                    print(&b, G.ifname);
+                    print(&b, "\" rc=");
+                    print(&b, (i64)rc);
+                    tlog(s8{b.buf, b.len});
+                }
+                allok = 0;
+            }
+        }
         for (i32 i = 0; i < G.conf->npeers; i++) {
             Peer *p = G.peers + i;
             u32 eph = ntohl(p->ep.sin_addr.s_addr);
@@ -1203,6 +1515,10 @@ static DWORD WINAPI route_thread(void *)
                     }
                 }
             }
+            if (G.v6ready)
+                for (i32 k = 0; k < p->ncidrs6; k++)
+                    v6_route(G.ifname, p->cidrs6[k].net, p->cidrs6[k].plen,
+                             true);
         }
         if (allok) return 0;
     }
@@ -1240,7 +1556,7 @@ static i32 cmd_run(Conf *c)
         if (wt.luid_to_index(&luid, &ifidx) || !ifidx)
             die("wintun adapter has no ifindex\n");
         G.if_index = ifidx;
-        if (!wintun_set_addr(luid, ifidx, local, mask))
+        if (local && !wintun_set_addr(luid, ifidx, local, mask))
             tlog("CreateUnicastIpAddressEntry failed\n");
         remote = 0;                     // on-link: v1 route API wants a
                                         // zero nexthop (own address gets
@@ -1249,6 +1565,9 @@ static i32 cmd_run(Conf *c)
     } else {
         guid = tap_guid(perm, c->adapter);
         if (!guid.data) die("no TAP-Windows adapter found\n");
+        // CONFIG_TUN + DHCP_MASQ + adapter_ready all key on a v4 address;
+        // a v6-only conf can't drive the TAP path (wintun can)
+        if (!local) die("TAP path needs an IPv4 Address\n");
         tap = tap_open(guid);
         if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
         u32 media = 1;
@@ -1399,8 +1718,13 @@ static i32 cmd_run(Conf *c)
                         DeleteIpForwardEntry(rows + j);
                 }
             }
+            if (G.v6ready)
+                for (i32 k = 0; k < c->peers[i].ncidrs6; k++)
+                    v6_route(G.ifname, c->peers[i].cidrs6[k].net,
+                             c->peers[i].cidrs6[k].plen, false);
         }
     }
+    if (G.v6ready && c->plen6) set_v6_addr(G.ifname, c->ip6, false);
     return 0;
 }
 
