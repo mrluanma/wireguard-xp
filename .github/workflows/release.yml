@@ -60,8 +60,8 @@ jobs:
           $pb = ($kb | .\wg.exe pubkey).Trim()
           if (-not $pa -or -not $pb) { throw "keygen failed" }
 
-          "[Interface]`nPrivateKey = $ka`nAddress = 10.90.0.1/30`nListenPort = 51901`n`n[Peer]`nPublicKey = $pb`nEndpoint = 127.0.0.1:51902`nAllowedIPs = 192.168.64.99/32`n" | Out-File -Encoding ascii za.conf
-          "[Interface]`nPrivateKey = $kb`nAddress = 10.92.0.1/30`nListenPort = 51902`n`n[Peer]`nPublicKey = $pa`nEndpoint = 127.0.0.1:51901`nAllowedIPs = 192.168.64.98/32`n" | Out-File -Encoding ascii zb.conf
+          "[Interface]`nPrivateKey = $ka`nAddress = 10.90.0.1/30, fd00:90::1/128`nListenPort = 51901`n`n[Peer]`nPublicKey = $pb`nEndpoint = 127.0.0.1:51902`nAllowedIPs = 192.168.64.99/32, fd00:99::/64`n" | Out-File -Encoding ascii za.conf
+          "[Interface]`nPrivateKey = $kb`nAddress = 10.92.0.1/30, fd00:92::1/128`nListenPort = 51902`n`n[Peer]`nPublicKey = $pa`nEndpoint = 127.0.0.1:51901`nAllowedIPs = 192.168.64.98/32, fd00:98::/64`n" | Out-File -Encoding ascii zb.conf
 
           New-NetFirewallRule -DisplayName wgxp-wintun -Direction Inbound -Program "$PWD\wg.exe" -Action Allow | Out-Null
 
@@ -87,6 +87,27 @@ jobs:
           $rxa = [int64][regex]::Match($za, "transfer_rx=(\d+)").Groups[1].Value
           $rxb = [int64][regex]::Match($zb, "transfer_rx=(\d+)").Groups[1].Value
           if ($rxa -lt 1000000 -or $rxb -lt 1000000) { throw "no decrypted tunnel traffic: rx=$rxa/$rxb" }
+
+          # IPv6 phase: addresses + routes went through the v6 iphlpapi
+          # rows; sending into the v6 allowed-ips exercises peer_for_dst6,
+          # and the first sends drive ND through our in-process NA responder
+          $u6 = New-Object System.Net.Sockets.UdpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+          $b6 = New-Object byte[] 1400
+          1..50 | ForEach-Object { $u6.Send($b6, $b6.Length, "fd00:99::5", 9999) | Out-Null }
+          1..50 | ForEach-Object { $u6.Send($b6, $b6.Length, "fd00:98::5", 9999) | Out-Null }
+          Start-Sleep 2   # let the NS/NA exchange settle the neighbor entry
+          1..500 | ForEach-Object { $u6.Send($b6, $b6.Length, "fd00:99::5", 9999) | Out-Null }
+          1..500 | ForEach-Object { $u6.Send($b6, $b6.Length, "fd00:98::5", 9999) | Out-Null }
+          Start-Sleep 2
+
+          $za6 = .\wg.exe show za | Out-String
+          $zb6 = .\wg.exe show zb | Out-String
+          Get-NetIPAddress -AddressFamily IPv6 | Where-Object { $_.IPAddress -match "^fd00:9" } | Format-Table InterfaceAlias, IPAddress, PrefixLength
+          route print -6 | Select-String "fd00:9"
+          $rxa6 = [int64][regex]::Match($za6, "transfer_rx=(\d+)").Groups[1].Value
+          $rxb6 = [int64][regex]::Match($zb6, "transfer_rx=(\d+)").Groups[1].Value
+          if ($rxa6 -le $rxa -or $rxb6 -le $rxb) { throw "no decrypted v6 tunnel traffic: rx=$rxa->$rxa6/$rxb->$rxb6" }
+
           .\wg.exe down za
           .\wg.exe down zb
 
