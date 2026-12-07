@@ -7,9 +7,12 @@ WGTUN_A := wgtun/target/$(TARGET)/release/libwgtun.a
 
 CXX     := i686-w64-mingw32-g++
 WINDRES := i686-w64-mingw32-windres
+# -fno-tree-loop-distribute-patterns: without it GCC can rewrite a loop
+# inside our own strlen/mem* implementations into a call to the very
+# function being defined -> tail-call to itself -> infinite jmp $
 CFLAGS  := -Os -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables \
            -fno-stack-protector -mno-stack-arg-probe -static -nostdlib -Wall -Wextra -Isrc \
-           $(ARCHFLAGS)
+           -fno-tree-loop-distribute-patterns $(ARCHFLAGS)
 LDLIBS  := -lgcc -lkernel32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -liphlpapi -lshell32 -lcomctl32
 
 all: wg.exe wg-gui.exe
@@ -39,8 +42,13 @@ driver/wintun.dll:
 wireguard-xp-setup.exe: wg.exe wg-gui.exe installer.nsi driver/wintun.dll
 	makensis installer.nsi
 
+tools/iperf3x.exe: tools/iperf3x.c
+	i686-w64-mingw32-gcc -Os -nostdlib -static \
+	    -fno-tree-loop-distribute-patterns -o $@ $< -lkernel32 -lws2_32 -lgcc
+
 clean:
-	rm -f wg.exe wg-gui.exe src/wg.res wireguard-xp-setup.exe driver/wintun.dll
+	rm -f wg.exe wg-gui.exe src/wg.res wireguard-xp-setup.exe driver/wintun.dll \
+	    tools/iperf3x.exe
 	cd wgtun && $(CARGO) clean --target $(TARGET)
 
 .PHONY: all clean wireguard-xp-setup.exe

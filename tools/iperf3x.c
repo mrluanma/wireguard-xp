@@ -11,7 +11,9 @@ enum { TEST_START=1, TEST_RUNNING=2, TEST_END=4, PARAM_EXCHANGE=9,
        EXCHANGE_RESULTS=13, DISPLAY_RESULTS=14, IPERF_START=15, IPERF_DONE=16 };
 enum { ACCESS_DENIED=-1, SERVER_ERROR=-3 };
 
-__SIZE_TYPE__ strlen(const char *s) { __SIZE_TYPE__ n = 0; while (s[n]) n++; return n; }
+// pointer form only: GCC turns while(s[n]) into a strlen() call
+// (loop-distribute-patterns), which tail-jumps to itself here
+__SIZE_TYPE__ strlen(const char *s) { const char *e = s; while (*e) e++; return e - s; }
 
 static void out(const char *s) {
     DWORD n = 0;
@@ -97,11 +99,13 @@ void mainCRTStartup(void) {
     }
     if (!secs) secs = 10;
 
+
     WSADATA wd;
     WSAStartup(MAKEWORD(2, 2), &wd);
 
     SOCKET ctl = dial(ip, 5201);
     if (ctl == INVALID_SOCKET) { out("control connect failed\n"); ExitProcess(1); }
+
     // the client generates the 37-byte cookie; it rides inside the params
     // JSON, and each data stream echoes it raw on connect for verification
     char cookie[38];
@@ -121,7 +125,7 @@ void mainCRTStartup(void) {
     p = cat(p, u64s((unsigned)secs, nb + 24));
     p = cat(p, reverse ? " -R\n" : "\n");
     *p = 0;
-    out(line);
+    out(line); 
 
     p = params;
     p = cat(p, "{\"tcp\":true,\"omit\":0,\"time\":");
@@ -140,6 +144,7 @@ void mainCRTStartup(void) {
 
     SOCKET ds = INVALID_SOCKET;
     unsigned long long bytes = 0;
+    unsigned long nsend = 0, lasterr = 0;
     unsigned long t0 = GetTickCount();
     char st;
 
@@ -176,14 +181,17 @@ void mainCRTStartup(void) {
                         if (!FD_ISSET(ds, &rd)) continue;
                         n = recv(ds, buf, sizeof buf, 0);
                     } else {
-                        if (!FD_ISSET(ds, &wr)) continue;
+                        // probe send() directly rather than trusting
+                        // select() writability (FD_WRITE is edge-recorded)
                         n = send(ds, buf, sizeof buf, 0);
                     }
                     if (n <= 0) {
                         int e = WSAGetLastError();
+                        lasterr = e;
                         if (e == WSAEWOULDBLOCK) continue;
                         break;
                     }
+                    nsend++;
                     bytes += (unsigned)n;
                 }
                 if (ended) {
@@ -238,7 +246,7 @@ void mainCRTStartup(void) {
             p = cat(p, u64s((unsigned long long)(signed char)st & 0xff, nb + 24));
             p = cat(p, "\n");
             *p = 0;
-            out(line);
+            out(line); 
             break;
         }
     }
@@ -258,9 +266,13 @@ report:
             p = cat(p, u64s(mbps100 / 100, nb + 24));
             *p++ = '.';
             p = cat(p, u64s(mbps100 % 100 + 100, nb + 24) + 1);
-            p = cat(p, " Mbits/s\n");
+            p = cat(p, " Mbits/s nsend=");
+            p = cat(p, u64s(nsend, nb + 24));
+            p = cat(p, " err=");
+            p = cat(p, u64s(lasterr, nb + 24));
+            p = cat(p, "\n");
             *p = 0;
-            out(line);
+            out(line); 
         }
     }
 done:
