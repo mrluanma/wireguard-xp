@@ -445,6 +445,7 @@ static struct {
     void   (WINAPI *init_fwd2)(void *);
     DWORD  (WINAPI *create_fwd2)(const void *);
     DWORD  (WINAPI *delete_fwd2)(const void *);
+    DWORD  (WINAPI *delete_unicast)(const void *);
 } wt;
 
 // C++ forbids casting FARPROC to a function pointer; memcpy dodges it
@@ -479,7 +480,8 @@ static b32 wintun_load()
         && loadproc(ip, "CreateUnicastIpAddressEntry", &wt.create_unicast)
         && loadproc(ip, "InitializeIpForwardEntry", &wt.init_fwd2)
         && loadproc(ip, "CreateIpForwardEntry2", &wt.create_fwd2)
-        && loadproc(ip, "DeleteIpForwardEntry2", &wt.delete_fwd2);
+        && loadproc(ip, "DeleteIpForwardEntry2", &wt.delete_fwd2)
+        && loadproc(ip, "DeleteUnicastIpAddressEntry", &wt.delete_unicast);
 }
 
 // hand-packed MIB_IPFORWARD_ROW2 (104 bytes): the v1 route API rejects
@@ -505,6 +507,31 @@ static i32 cidr_rows2(const Cidr *cd, u8 (*rows)[112], u64 luid, u32 ifidx)
     return n;
 }
 
+// v6 variant: same row shape — SOCKADDR_INET is 28 bytes either way,
+// only the family tag and the 16-byte address offset change. The
+// (plen+1) split matches v6_route: it outranks RA-learned (RIO) routes
+// of the same length on the LAN interface.
+static i32 cidr6_rows2(const Cidr6 *cd, u8 (*rows)[112], u64 luid, u32 ifidx)
+{
+    i32 n = cd->plen == 128 ? 1 : 2;
+    for (i32 i = 0; i < n; i++) {
+        u8 *r = rows[i];
+        wt.init_fwd2(r);
+        *(u64 *)(r + 0)  = luid;
+        *(u32 *)(r + 8)  = ifidx;
+        u8 net[16];
+        memcpy(net, cd->net, 16);
+        if (i) net[cd->plen >> 3] |= (u8)(0x80 >> (cd->plen & 7));
+        *(u16 *)(r + 12) = AF_INET6;                  // DestinationPrefix v6
+        memcpy(r + 20, net, 16);                      // sin6_addr @ +8
+        r[40]            = cd->plen == 128 ? 128 : (u8)(cd->plen + 1);
+        *(u16 *)(r + 44) = AF_INET6;                  // NextHop :: = on-link
+        *(u32 *)(r + 88) = 3;
+        r[94] = r[95] = 1;
+    }
+    return n;
+}
+
 // assign the conf Address to the adapter: pokes a hand-packed
 // MIB_UNICASTIPADDRESS_ROW (80 bytes) by offset because i686-gcc's u64
 // alignment does not match the MSVC layout the API expects
@@ -521,6 +548,32 @@ static b32 wintun_set_addr(u64 luid, u32 ifidx, u32 ip, u32 mask)
     row[60]            = (u8)plen;           // OnLinkPrefixLength
     *(u32 *)(row + 64) = 4;                  // DadState = IpDadStatePreferred
     return !wt.create_unicast(row);
+}
+
+// v6 variant: family + 16-byte Address.Ipv6.sin6_addr at offset 8
+static void v6_row(u8 *row, const u8 *ip6, u8 plen, u64 luid, u32 ifidx)
+{
+    wt.init_unicast(row);
+    *(u16 *)(row + 0)  = AF_INET6;
+    memcpy(row + 8, ip6, 16);
+    *(u64 *)(row + 32) = luid;
+    *(u32 *)(row + 40) = ifidx;
+    row[60]            = plen;
+    *(u32 *)(row + 64) = 4;
+}
+
+static b32 wintun_set_addr6(u64 luid, u32 ifidx, const u8 *ip6, u8 plen)
+{
+    u8 row[80];
+    v6_row(row, ip6, plen, luid, ifidx);
+    return !wt.create_unicast(row);
+}
+
+static void wintun_del_addr6(u64 luid, u32 ifidx, const u8 *ip6, u8 plen)
+{
+    u8 row[80];
+    v6_row(row, ip6, plen, luid, ifidx);
+    wt.delete_unicast(row);
 }
 
 // ---------------------------------------------------------------------------
@@ -1514,35 +1567,48 @@ static DWORD WINAPI route_thread(void *)
     find_escape();
     for (i32 tries = 0; tries <= 240; tries++) {
         if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
-        u32 idx = adapter_ready(G.guid);
+        // wintun adapters carry their address from boot; the TAP path has
+        // to wait for the fake DHCP lease to land
+        u32 idx = G.wt_sess ? G.if_index : adapter_ready(G.guid);
         if (!idx) continue;
         G.if_index = idx;
         i32 allok = 1;
         if (G.conf->plen6 && !G.v6ready) {
-            EnterCriticalSection(&G.lock);
-            if (!G.ifname.len) G.ifname = if_name(perm, G.guid);
-            LeaveCriticalSection(&G.lock);
-            // the add itself is the probe: XP ships v6 uninstalled, so a
-            // failure triggers `install` (no-op when present) and the
-            // retry loop converges once the stack binds to the adapter
-            i32 rc = G.ifname.len ? set_v6_addr(G.ifname, G.conf->ip6, true)
-                                  : -1;
-            if (!rc) {
-                G.v6ready = true;
-            } else {
-                netsh6("install");
-                static b32 logged;
-                if (!logged) {
-                    logged = true;
-                    u8 mem[128]; bufout b = {};
-                    b.buf = mem; b.cap = sizeof(mem);
-                    print(&b, "v6 addr on \"");
-                    print(&b, G.ifname);
-                    print(&b, "\" rc=");
-                    print(&b, (i64)rc);
-                    tlog(s8{b.buf, b.len});
+            if (G.wt_sess) {
+                // Vista+: real API, no stack install needed
+                if (wintun_set_addr6(G.wt_luid, idx, G.conf->ip6,
+                                     G.conf->plen6)) {
+                    G.v6ready = true;
+                } else {
+                    if (!tries) tlog("v6 addr failed\n");
+                    allok = 0;
                 }
-                allok = 0;
+            } else {
+                EnterCriticalSection(&G.lock);
+                if (!G.ifname.len) G.ifname = if_name(perm, G.guid);
+                LeaveCriticalSection(&G.lock);
+                // the add itself is the probe: XP ships v6 uninstalled, so
+                // a failure triggers `install` (no-op when present) and the
+                // retry loop converges once the stack binds to the adapter
+                i32 rc = G.ifname.len
+                       ? set_v6_addr(G.ifname, G.conf->ip6, true) : -1;
+                if (!rc) {
+                    G.v6ready = true;
+                } else {
+                    netsh6("install");
+                    static b32 logged;
+                    if (!logged) {
+                        logged = true;
+                        u8 mem[128]; bufout b = {};
+                        b.buf = mem; b.cap = sizeof(mem);
+                        print(&b, "v6 addr on \"");
+                        print(&b, G.ifname);
+                        print(&b, "\" rc=");
+                        print(&b, (i64)rc);
+                        tlog(s8{b.buf, b.len});
+                    }
+                    allok = 0;
+                }
             }
         }
         for (i32 i = 0; i < G.conf->npeers; i++) {
@@ -1581,10 +1647,26 @@ static DWORD WINAPI route_thread(void *)
                     }
                 }
             }
-            if (G.v6ready)
-                for (i32 k = 0; k < p->ncidrs6; k++)
-                    v6_route(G.ifname, p->cidrs6[k].net, p->cidrs6[k].plen,
-                             true);
+            if (G.v6ready) {
+                for (i32 k = 0; k < p->ncidrs6; k++) {
+                    if (G.wt_sess) {
+                        u8 rows[2][112];
+                        i32 n = cidr6_rows2(p->cidrs6 + k, rows,
+                                            G.wt_luid, idx);
+                        for (i32 j = 0; j < n; j++) {
+                            DWORD gle = wt.create_fwd2(rows[j]);
+                            if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                                allok = 0;
+                                if (!tries)
+                                    tlog_err("cidr6 route failed", gle);
+                            }
+                        }
+                    } else {
+                        v6_route(G.ifname, p->cidrs6[k].net,
+                                 p->cidrs6[k].plen, true);
+                    }
+                }
+            }
         }
         if (allok) return 0;
     }
@@ -1830,13 +1912,27 @@ static i32 cmd_run(Conf *c)
                         DeleteIpForwardEntry(rows + j);
                 }
             }
-            if (G.v6ready)
-                for (i32 k = 0; k < c->peers[i].ncidrs6; k++)
-                    v6_route(G.ifname, c->peers[i].cidrs6[k].net,
-                             c->peers[i].cidrs6[k].plen, false);
+            if (G.v6ready) {
+                for (i32 k = 0; k < c->peers[i].ncidrs6; k++) {
+                    if (G.wt_sess) {
+                        u8 rows[2][112];
+                        i32 n = cidr6_rows2(c->peers[i].cidrs6 + k, rows,
+                                            G.wt_luid, G.if_index);
+                        for (i32 j = 0; j < n; j++)
+                            wt.delete_fwd2(rows[j]);
+                    } else {
+                        v6_route(G.ifname, c->peers[i].cidrs6[k].net,
+                                 c->peers[i].cidrs6[k].plen, false);
+                    }
+                }
+            }
         }
     }
-    if (G.v6ready && c->plen6) set_v6_addr(G.ifname, c->ip6, false);
+    if (G.v6ready && c->plen6) {
+        if (G.wt_sess) wintun_del_addr6(G.wt_luid, G.if_index, c->ip6,
+                                        c->plen6);
+        else set_v6_addr(G.ifname, c->ip6, false);
+    }
     return 0;
 }
 
