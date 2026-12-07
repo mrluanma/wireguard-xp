@@ -446,6 +446,8 @@ static struct {
     DWORD  (WINAPI *create_fwd2)(const void *);
     DWORD  (WINAPI *delete_fwd2)(const void *);
     DWORD  (WINAPI *delete_unicast)(const void *);
+    DWORD  (WINAPI *fwd_table2)(u16, void **);      // GetIpForwardTable2
+    void   (WINAPI *free_mib)(void *);             // FreeMibTable
 } wt;
 
 // C++ forbids casting FARPROC to a function pointer; memcpy dodges it
@@ -481,7 +483,9 @@ static b32 wintun_load()
         && loadproc(ip, "InitializeIpForwardEntry", &wt.init_fwd2)
         && loadproc(ip, "CreateIpForwardEntry2", &wt.create_fwd2)
         && loadproc(ip, "DeleteIpForwardEntry2", &wt.delete_fwd2)
-        && loadproc(ip, "DeleteUnicastIpAddressEntry", &wt.delete_unicast);
+        && loadproc(ip, "DeleteUnicastIpAddressEntry", &wt.delete_unicast)
+        && loadproc(ip, "GetIpForwardTable2", &wt.fwd_table2)
+        && loadproc(ip, "FreeMibTable", &wt.free_mib);
 }
 
 // hand-packed MIB_IPFORWARD_ROW2 (104 bytes): the v1 route API rejects
@@ -587,6 +591,8 @@ struct Peer : PeerCfg {
     b32           up = false;     // established once
     u64           rx = 0, tx = 0;
     i64           last_hs = 0;    // unix ms of last established
+    u32           esc6_if = 0;    // ifindex of installed v6 escape route
+    b32           esc6_gwd = 0;   // ... via esc6_gw (vs on-link direct)
 };
 
 struct Tun {
@@ -607,6 +613,8 @@ struct Tun {
     u32        if_index;
     u32        esc_gw, esc_if;    // pre-tunnel default route (endpoint escape)
     u32        esc_ip, esc_mask;  // escape interface's own addr/subnet
+    u8         esc6_gw[16];       // pre-tunnel v6 default nexthop (wintun only)
+    u32        esc6_if;
     s8         guid;              // adapter NetCfgInstanceId
     s8         ifname;            // "Local Area Connection N" (netsh v6)
     b32        v6ready;           // v6 stack up + address assigned
@@ -1559,12 +1567,85 @@ static void escape_row(const sockaddr_in *ep, MIB_IPFORWARDROW *r)
     }
 }
 
+// v6 escape: GetIpForwardTable2 rows are real MSVC-packed
+// MIB_IPFORWARD_ROW2s (104-byte stride, first row 8 bytes into the
+// table). find the lowest-metric ::/0 row with a v6 nexthop
+static void find_escape6()
+{
+    if (G.esc6_if) return;
+    void *tp = 0;
+    if (wt.fwd_table2(AF_INET6, &tp)) return;
+    u8 *tab = (u8 *)tp;
+    u32 n = *(u32 *)tab;
+    u8 *r = tab + 8;
+    u32 best = ~0u;
+    static const u8 zero[16] = {};
+    for (u32 i = 0; i < n; i++, r += 104) {
+        if (*(u16 *)(r + 12) != AF_INET6 || r[40]) continue;   // not ::/0
+        if (*(u16 *)(r + 44) != AF_INET6) continue;
+        if (!memcmp(r + 52, zero, 16)) continue;               // on-link, no gw
+        u32 m = *(u32 *)(r + 84);                              // Metric
+        if (m < best) {
+            best = m;
+            G.esc6_if = *(u32 *)(r + 8);
+            memcpy(G.esc6_gw, r + 52, 16);
+        }
+    }
+    wt.free_mib(tab);
+}
+
+// ifindex of the best on-link (nexthop ::) v6 route containing dst,
+// excluding the tunnel's own interface; 0 = dst is not on-link anywhere
+static u32 v6_onlink_if(const u8 *dst)
+{
+    void *tp = 0;
+    if (wt.fwd_table2(AF_INET6, &tp)) return 0;
+    u8 *tab = (u8 *)tp;
+    u32 n = *(u32 *)tab;
+    u8 *r = tab + 8;
+    u32 ifidx = 0;
+    u8 bestplen = 0;
+    static const u8 zero[16] = {};
+    for (u32 i = 0; i < n; i++, r += 104) {
+        if (*(u16 *)(r + 12) != AF_INET6) continue;
+        u8 plen = r[40];
+        if (!plen || plen <= bestplen) continue;
+        if (*(u16 *)(r + 44) != AF_INET6) continue;
+        if (memcmp(r + 52, zero, 16)) continue;                // has a gateway
+        if (*(u32 *)(r + 8) == G.if_index) continue;           // tunnel iface
+        const u8 *net = r + 20;
+        i32 bit = 0;
+        for (; bit < plen; bit++) {
+            i32 m = 0x80 >> (bit & 7);
+            if ((dst[bit >> 3] & m) != (net[bit >> 3] & m)) break;
+        }
+        if (bit == plen) { bestplen = plen; ifidx = *(u32 *)(r + 8); }
+    }
+    wt.free_mib(tab);
+    return ifidx;
+}
+
+// /128 endpoint escape row: direct (on-link) when gw is null, else via gw
+static void escape6_row(u8 *r, const u8 *addr, u32 ifidx, const u8 *gw)
+{
+    wt.init_fwd2(r);
+    *(u32 *)(r + 8)  = ifidx;              // ifindex alone suffices
+    *(u16 *)(r + 12) = AF_INET6;
+    memcpy(r + 20, addr, 16);
+    r[40]            = 128;
+    *(u16 *)(r + 44) = AF_INET6;
+    if (gw) memcpy(r + 52, gw, 16);        // else :: = on-link
+    *(u32 *)(r + 88) = 3;
+    r[94] = r[95] = 1;
+}
+
 // install a route per allowed cidr via the link's remote end, retrying
 // until the adapter is ready; a roaming endpoint is not re-resolved —
 // wg down/up refreshes it
 static DWORD WINAPI route_thread(void *)
 {
     find_escape();
+    if (G.wt_sess) find_escape6();
     for (i32 tries = 0; tries <= 240; tries++) {
         if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
         // wintun adapters carry their address from boot; the TAP path has
@@ -1622,6 +1703,36 @@ static DWORD WINAPI route_thread(void *)
                 if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
                     allok = 0;
                     if (tries == 0) tlog_err("escape route failed", gle);
+                }
+            } else if (G.wt_sess && p->ep.ss_family == AF_INET6
+                       && !p->esc6_if) {
+                // v6 endpoint escape (Vista+ only — XP has no v6 route
+                // API). Link-local is on-link on its scope; an address
+                // under a LAN on-link prefix goes direct; anything else
+                // needs the v6 default gateway
+                const sockaddr_in6 *e6 = (const sockaddr_in6 *)&p->ep;
+                const u8 *a = e6->sin6_addr.u.Byte;
+                b32 loop6 = !memcmp(a, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1", 16);
+                if (!loop6) {
+                    u32 ifx = 0; b32 gwd = 0;
+                    if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)
+                        ifx = e6->sin6_scope_id ? e6->sin6_scope_id
+                                                : G.esc6_if;
+                    else if ((ifx = v6_onlink_if(a))) ;
+                    else if (G.esc6_if) { ifx = G.esc6_if; gwd = 1; }
+                    if (ifx) {
+                        u8 row[112];
+                        escape6_row(row, a, ifx, gwd ? G.esc6_gw : 0);
+                        DWORD gle = wt.create_fwd2(row);
+                        if (!gle || gle == ERROR_OBJECT_ALREADY_EXISTS) {
+                            p->esc6_if = ifx;
+                            p->esc6_gwd = gwd;
+                        } else {
+                            allok = 0;
+                            if (!tries) tlog_err("v6 escape route failed",
+                                                 gle);
+                        }
+                    }
                 }
             }
             for (i32 k = 0; k < p->ncidrs; k++) {
@@ -1896,6 +2007,15 @@ static i32 cmd_run(Conf *c)
                 MIB_IPFORWARDROW r;
                 escape_row((sockaddr_in *)&G.peers[i].ep, &r);
                 DeleteIpForwardEntry(&r);
+            }
+            if (G.peers[i].esc6_if) {
+                u8 row[112];
+                escape6_row(row,
+                            ((const sockaddr_in6 *)&G.peers[i].ep)
+                                ->sin6_addr.u.Byte,
+                            G.peers[i].esc6_if,
+                            G.peers[i].esc6_gwd ? G.esc6_gw : 0);
+                wt.delete_fwd2(row);
             }
             for (i32 k = 0; k < c->peers[i].ncidrs; k++) {
                 if (G.wt_sess) {

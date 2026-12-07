@@ -87,10 +87,12 @@ Two details worth knowing:
 
 Limitations:
 
-- No v6 escape host route — XP offers no reliable way to discover the
-  LAN's v6 gateway. A v6 `Endpoint` works fine with any AllowedIPs
-  short of `::/0`; `::/0` plus a v6 endpoint hairpins the handshake
-  UDP.
+- No v6 escape host route on the XP/TAP backend — XP exposes no v6
+  route-table API, so there is no gateway to discover. A v6 `Endpoint`
+  works fine there with any AllowedIPs short of `::/0`; `::/0` plus a
+  v6 endpoint hairpins the handshake UDP. (Vista+/wintun does install
+  a /128 escape via `GetIpForwardTable2` + `CreateIpForwardEntry2`,
+  on-link or via the v6 default gateway as needed.)
 - On XP/TAP a config must still carry a v4 `Address` — the tap0901
   setup path (fake-DHCP addressing) is v4-shaped. Wintun configs can
   be v6-only.
