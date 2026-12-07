@@ -59,6 +59,42 @@ wg selftest | wg bench          in-process crypto/datapath checks
 Each running tunnel listens on `\\.\pipe\wgxp-<name>` and answers the
 same `get=1`/`set=1` UAPI protocol as `wg-quick`/`wg` elsewhere.
 
+## IPv6
+
+`Address`, `AllowedIPs`, and `Endpoint` all accept IPv6 — tunnel
+addresses like `fd00::9/128`, v6 prefixes in allowed-ips, and
+`[v6]:port` endpoints both work on every supported OS.
+
+On XP, iphlpapi predates the IPv6 management APIs, so configuration
+runs through `netsh interface ipv6`: the v6 stack itself is installed
+on demand (`netsh` ships it uninstalled), addresses and routes go on
+the adapter by its friendly name. On Vista+ the same setup goes
+through `CreateUnicastIpAddressEntry`/`CreateIpForwardEntry2` like
+everything else.
+
+Two details worth knowing:
+
+- Neighbor discovery is answered in-process. Both tap0901 and wintun
+  present a generic L3 NIC, so tcpip still NS-resolves on-link
+  destinations — `wg.exe` answers those NS messages with a fabricated
+  NA (the same role wireguard-nt's driver plays internally). Until
+  then nothing flows, which makes ND resolution a hard dependency,
+  not an optimization.
+- Every `AllowedIPs` prefix shorter than /128 installs as its two
+  `(plen+1)` halves. Strictly-longer prefixes deterministically beat
+  routes learned from LAN router advertisements, where an
+  equal-length manual route can lose.
+
+Limitations:
+
+- No v6 escape host route — XP offers no reliable way to discover the
+  LAN's v6 gateway. A v6 `Endpoint` works fine with any AllowedIPs
+  short of `::/0`; `::/0` plus a v6 endpoint hairpins the handshake
+  UDP.
+- On XP/TAP a config must still carry a v4 `Address` — the tap0901
+  setup path (fake-DHCP addressing) is v4-shaped. Wintun configs can
+  be v6-only.
+
 ## Architecture
 
 ```
