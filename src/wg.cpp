@@ -300,7 +300,8 @@ static Conf *parse_conf(Arena *a, s8 path)
                 }
                 if (!c->ip && !c->plen6) die("no Address\n");
             } else if (key == "ListenPort") {
-                i64 v; if (parse_int(val, &v)) c->listen = (u32)v;
+                i64 v; if (parse_int(val, &v) && v > 0 && v < 65536)
+                    c->listen = (u32)v;
             } else if (key == "DNS") {
                 c->dns = copy(a, val);
             } else if (key == "Adapter") {
