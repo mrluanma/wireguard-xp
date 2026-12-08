@@ -392,7 +392,9 @@ static s8 tap_guid(Arena *a, u32 want = 0)
         char comp[64];
         DWORD clen = sizeof(comp), typ = 0;
         LONG ok = RegQueryValueExA(k, "ComponentId", 0, &typ, (LPBYTE)comp, &clen);
-        if (ok || (lstrcmpA(comp, "tap0901") && lstrcmpA(comp, "tap0801"))) {
+        if (ok) { RegCloseKey(k); continue; }
+        comp[clen < sizeof(comp) ? clen : sizeof(comp) - 1] = 0;
+        if (lstrcmpA(comp, "tap0901") && lstrcmpA(comp, "tap0801")) {
             RegCloseKey(k);
             continue;
         }
