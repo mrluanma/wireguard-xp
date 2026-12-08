@@ -627,7 +627,7 @@ enum { OP_UP, OP_DOWN, OP_STATUS };
 struct Op {
     i32     op;
     b32     failed;
-    wchar_t name[64];
+    wchar_t name[128];   // listbox labels reach 127 chars
     s8      text;
     u8      mem[192 << 10];
 };
