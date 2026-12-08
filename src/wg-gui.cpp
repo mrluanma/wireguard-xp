@@ -196,12 +196,20 @@ static void open_conf(s8 name)
                     print(&b, "\r");
                 print(&b, s8{text.data + i, 1});
             }
-            HANDLE f = CreateFileW(wpath, GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
+            // write a sibling temp and swap in place: CREATE_ALWAYS
+            // truncates first, so a failed write would leave a husk
+            s8 tmp8 = concat(scratch, path, s8{".tmp"});
+            wchar_t *wtmp = towide(scratch, tmp8);
+            HANDLE f = CreateFileW(wtmp, GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
                                    FILE_ATTRIBUTE_NORMAL, 0);
             if (f != INVALID_HANDLE_VALUE) {
                 DWORD w;
                 WriteFile(f, b.buf, (DWORD)b.len, &w, 0);
                 CloseHandle(f);
+                if (w == b.len)
+                    MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING);
+                else
+                    DeleteFileW(wtmp);
             }
         }
     }
