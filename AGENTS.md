@@ -41,6 +41,11 @@ install-tap|bench`.
 - End-to-end vs Alpine (`ssh alpine`, real kernel wg on `wg0` 192.168.64.7:51820):
   tunnel IPs 10.77.0.1 (alpine) <-> 10.77.0.2 (XP tap). `ping` on XP is BusyBox:
   `ping -c 3 -W 3 10.77.0.1`.
+- Throughput: `tools/iperf3x.exe` (built by `make`, minimal iperf3 client)
+  vs stock `iperf3 -s -D` on alpine —
+  `ssh xp 'C:/wgxp/iperf3x.exe 10.77.0.1 -t 8'` for upload, append `-R`
+  for download. Ballpark on the UTM VMs: ~21 Mbit/s up, ~32 down
+  (XP's CPU/NIC ceiling, not MTU).
 - GUI driving: `ssh xp 'C:/w64devkit/bin/winctl.exe shot "WireGuard"'`;
   `winctl cmd "WireGuard" <id>` posts WM_COMMAND (102=Activate, 103=Deactivate,
   104=Refresh). `winctl click`/`key` do NOT reach child controls (listbox).
