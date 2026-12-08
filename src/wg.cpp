@@ -1345,6 +1345,25 @@ static DWORD WINAPI pipe_thread(void *)
     i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)G.conf->name.data,
                                  (i32)G.conf->name.len, wname + 14, 110);
     wname[14 + nl] = 0;
+    // the first instance carries FILE_FLAG_FIRST_PIPE_INSTANCE so a
+    // second "wg run" on the same conf fails here and quits — two
+    // tunnels would silently split the shared UDP port's datagrams and
+    // answer the same pipe. h0 stays open for the process lifetime:
+    // closing it would leave a window for another process to claim
+    // first-instance, and the flag must also be dropped for further
+    // instances since it denies them even in this process.
+    HANDLE h0 = CreateNamedPipeW(wname,
+                                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                 8, 8192, 8192, 0, 0);
+    if (h0 == INVALID_HANDLE_VALUE) {
+        const char *m = GetLastError() == ERROR_ACCESS_DENIED
+                      ? "a tunnel with this name is already running\n"
+                      : "CreateNamedPipe failed\n";
+        tlog(s8{(u8 *)m, (size)strlen(m)});
+        if (GetLastError() == ERROR_ACCESS_DENIED) SetEvent(G.quit);
+        return 0;
+    }
     for (;;) {
         HANDLE h = CreateNamedPipeW(wname, PIPE_ACCESS_DUPLEX,
                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
