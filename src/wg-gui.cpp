@@ -381,20 +381,40 @@ static LRESULT CALLBACK edproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                 if (v.len) { print(&b, ED_KEY[i]); print(&b, " = ");
                              print(&b, v); print(&b, "\r\n"); }
             }
+            // extra lines were captured in section order but the box
+            // is single-scope: emit them under [Interface], where
+            // unknown keys like MTU/Adapter keep working. Peer-scope
+            // leftovers are inert there too (unknown keys are ignored).
+            s8 x = ed_get(edextra);
+            if (x.len) { print(&b, "\r\n"); print(&b, x); print(&b, "\r\n"); }
             print(&b, "\r\n[Peer]\r\n");
             for (i32 i = 4; i < NEDF; i++) {
                 s8 v = ed_get(edf[i]);
                 if (v.len) { print(&b, ED_KEY[i]); print(&b, " = ");
                              print(&b, v); print(&b, "\r\n"); }
             }
-            s8 x = ed_get(edextra);
-            if (x.len) { print(&b, "\r\n"); print(&b, x); print(&b, "\r\n"); }
-            HANDLE f = CreateFileW(ed_wpath, GENERIC_WRITE, 0, 0,
+            // temp + rename like open_conf: CREATE_ALWAYS truncates
+            // first, so a failed write used to leave a husk silently
+            wchar_t *wtmp = towide(scratch, concat(scratch,
+                fromwide(scratch, ed_wpath, lstrlenW(ed_wpath)),
+                s8{".tmp"}));
+            HANDLE f = CreateFileW(wtmp, GENERIC_WRITE, 0, 0,
                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            DWORD wr = 0;
+            b32 ok = false;
             if (f != INVALID_HANDLE_VALUE) {
-                DWORD wr;
                 WriteFile(f, b.buf, (DWORD)b.len, &wr, 0);
                 CloseHandle(f);
+                ok = wr == b.len
+                  && MoveFileExW(wtmp, ed_wpath,
+                                 MOVEFILE_REPLACE_EXISTING
+                                 | MOVEFILE_WRITE_THROUGH);
+            }
+            if (!ok) {
+                DeleteFileW(wtmp);
+                MessageBoxW(w, L"save failed", L"WireGuard XP",
+                            MB_ICONERROR);
+                break;
             }
             DestroyWindow(w);
         } break;
@@ -409,6 +429,10 @@ static LRESULT CALLBACK edproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         EnableWindow(mainw, TRUE);
         SetForegroundWindow(mainw);
+        if (ed_text.data) {
+            HeapFree(GetProcessHeap(), 0, ed_text.data);
+            ed_text = s8{};
+        }
         scan_confs();
         return 0;
     }
@@ -423,9 +447,30 @@ static void edit_conf(s8 name)
     path = concat(scratch, path, name);
     path = concat(scratch, path, s8{".conf"});
     lstrcpynW(ed_wpath, towide(scratch, path), MAX_PATH);
-    // perm, not scratch: beg is restored on return, and ed_load would
-    // allocate over the text it is still parsing
-    ed_text = copy(perm, slurp(scratch, ed_wpath));
+    // heap, not perm/scratch: beg is restored on return (leaking every
+    // Edit into perm), and ed_load would allocate over scratch text it
+    // is still parsing. Freed in WM_DESTROY.
+    s8 sl = slurp(scratch, ed_wpath);
+    ed_text.len = sl.len;
+    ed_text.data = (u8 *)HeapAlloc(GetProcessHeap(), 0, sl.len ? sl.len : 1);
+    if (sl.len) memcpy(ed_text.data, sl.data, sl.len);
+
+    // the editor is single-peer by design: a second [Peer] would load
+    // into the same fields and collapse on save. Send multi-peer confs
+    // to Notepad instead of destroying them.
+    i32 npeer = 0;
+    s8 t = ed_text;
+    for (s8 l; (l = nextline(&t)).data;) {
+        s8 s = trim(l);
+        if (s == "[Peer]") npeer++;
+    }
+    if (npeer > 1) {
+        HeapFree(GetProcessHeap(), 0, ed_text.data);
+        ed_text = s8{};
+        open_conf(name);
+        scratch->beg = save;
+        return;
+    }
 
     s8 title = concat(scratch, name, s8{".conf - WireGuard XP"});
     WNDCLASSW wc = {};
@@ -443,7 +488,11 @@ static void edit_conf(s8 name)
                               CW_USEDEFAULT, CW_USEDEFAULT, 500, 460,
                               mainw, 0, wc.hInstance, 0);
     // window creation failed -> never leave mainw disabled
-    if (!ed) EnableWindow(mainw, TRUE);
+    if (!ed) {
+        EnableWindow(mainw, TRUE);
+        HeapFree(GetProcessHeap(), 0, ed_text.data);
+        ed_text = s8{};
+    }
     scratch->beg = save;
 }
 
