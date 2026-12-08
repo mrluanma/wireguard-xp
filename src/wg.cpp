@@ -1977,7 +1977,8 @@ static u32 v6_onlink_if(const u8 *dst)
     for (u32 i = 0; i < n; i++, r += 104) {
         if (*(u16 *)(r + 12) != AF_INET6) continue;
         u8 plen = r[40];
-        if (!plen || plen <= bestplen) continue;
+        // PrefixLength is a BYTE: a malformed row >128 reads dst[] OOB
+        if (!plen || plen > 128 || plen <= bestplen) continue;
         if (*(u16 *)(r + 44) != AF_INET6) continue;
         if (memcmp(r + 52, zero, 16)) continue;                // has a gateway
         if (*(u32 *)(r + 8) == G.if_index) continue;           // tunnel iface
