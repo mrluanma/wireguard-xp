@@ -2097,8 +2097,13 @@ static i32 cmd_run(Conf *c)
                     freeaddrinfo(ai);
                 }
             }
+            // no :port or a bad/out-of-range one used to leave sin_port
+            // at 0 (or wrap past 65535) -> handshakes to :0 that can
+            // never establish
             i64 pv;
-            if (parse_int(port, &pv)) ep_set_port(&p->ep, htons((u16)pv));
+            if (!port.len || !parse_int(port, &pv) || pv <= 0 || pv > 65535)
+                die("bad or missing port in Endpoint\n");
+            ep_set_port(&p->ep, htons((u16)pv));
         }
     }
     // AF_INET6 transport when any peer resolved to a v6 endpoint; the v6
