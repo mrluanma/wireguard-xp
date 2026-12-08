@@ -1417,7 +1417,14 @@ static DWORD WINAPI pipe_thread(void *)
         }
         ConnectNamedPipe(h, 0);
         HANDLE t = CreateThread(0, 0, pipe_conn, h, 0, 0);
-        if (t) CloseHandle(t);
+        if (t) {
+            CloseHandle(t);
+        } else {
+            // nobody will service this instance: an accepted client
+            // left unread wedges forever in FlushFileBuffers
+            DisconnectNamedPipe(h);
+            CloseHandle(h);
+        }
     }
     return 0;
 }
