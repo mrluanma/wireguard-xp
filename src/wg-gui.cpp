@@ -139,7 +139,9 @@ static void scan_confs(void)
     i32 cur = (i32)SendMessageW(listw, LB_GETCURSEL, 0, 0);
     if (cur != LB_ERR) {
         wchar_t wb[128];
-        if (SendMessageW(listw, LB_GETTEXT, cur, (LPARAM)wb) != LB_ERR)
+        // LB_GETTEXT is unbounded: a >127-char filename would smash wb
+        if (SendMessageW(listw, LB_GETTEXTLEN, cur, 0) < countof(wb)
+            && SendMessageW(listw, LB_GETTEXT, cur, (LPARAM)wb) != LB_ERR)
             sel = copy(scratch, fromwide(scratch, wb, lstrlenW(wb)));
     }
 
@@ -558,7 +560,9 @@ static s8 selected_name(void)
     i32 sel = (i32)SendMessageW(listw, LB_GETCURSEL, 0, 0);
     if (sel == LB_ERR) return s8{};
     wchar_t wb[128];
-    if (SendMessageW(listw, LB_GETTEXT, sel, (LPARAM)wb) == LB_ERR) return s8{};
+    if (SendMessageW(listw, LB_GETTEXTLEN, sel, 0) >= countof(wb)
+        || SendMessageW(listw, LB_GETTEXT, sel, (LPARAM)wb) == LB_ERR)
+        return s8{};
     s8 name = fromwide(scratch, wb, (size)lstrlenW(wb));
     if (name.len > 6 && !memcmp(name.data + name.len - 6, "  [up]", 6))
         name.len -= 6;
