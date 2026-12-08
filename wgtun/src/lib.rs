@@ -623,8 +623,12 @@ pub unsafe extern "C" fn wgt_handle_timeout(iface: *mut Iface, tid: u32, now_ms:
 /// Free a buffer produced by this library.
 #[no_mangle]
 pub unsafe extern "C" fn wgt_buf_free(ptr: *mut u8, len: i32) {
+    // free through the host allocator rather than Vec::from_raw_parts:
+    // leak_vec hands over only ptr+len, and a Vec's capacity may exceed
+    // its len — reconstructing with cap = len would pass the wrong
+    // Layout to dealloc
     if !ptr.is_null() && len > 0 {
-        drop(Vec::from_raw_parts(ptr, len as usize, len as usize));
+        wg_free(ptr, len as usize, 1);
     }
 }
 
