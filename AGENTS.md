@@ -30,6 +30,9 @@ nullprogram/skeeto coding style
 
 - Deploy: `scp wg.exe wg-gui.exe xp:C:/wgxp/` (kill running copies first —
   a running exe locks its file: `ssh xp 'taskkill /F /IM wg.exe'`).
+- **MSYS arg conversion**: XP-side bash rewrites `/<flag>` args into paths —
+  `setup.exe /S` and `cmd /c` silently break. Prefix commands with
+  `export MSYS2_ARG_CONV_EXCL="*"` or use `taskkill -f -im` style flags.
 - Keep `wg run` alive across ssh sessions: launch detached —
   `ssh xp 'cmd /c start "" /min C:\WINDOWS\system32\cmd.exe /c "C:\wgxp\wg.exe run C:\wgxp\test.conf > C:\wgxp\run.log 2>&1"'`
   (a plain `ssh xp 'wg run &'` is killed when the session ends).
