@@ -1762,7 +1762,9 @@ static i32 set_v6_addr(s8 name, const u8 *ip6, b32 add)
     i32 l = 0;
     const char *p = add ? "add address \"" : "delete address \"";
     while (*p) cmd[l++] = *p++;
-    for (size i = 0; i < name.len; i++) cmd[l++] = (char)name.data[i];
+    // cmd is 256; name is registry data — cap so the '" <v6>' fits
+    for (size i = 0; i < name.len && l < 205; i++)
+        cmd[l++] = (char)name.data[i];
     cmd[l++] = '"'; cmd[l++] = ' ';
     for (const char *s = a6; *s; s++) cmd[l++] = *s;
     cmd[l] = 0;
@@ -1781,7 +1783,8 @@ static void v6_route_cmd(char *cmd, const char *op, const u8 *m, u8 p, s8 name)
     if (p >= 10)  cmd[l++] = (char)('0' + (p / 10) % 10);
     cmd[l++] = (char)('0' + p % 10);
     cmd[l++] = ' '; cmd[l++] = '"';
-    for (size i = 0; i < name.len; i++) cmd[l++] = (char)name.data[i];
+    // callers' cmd[] is 256 and name is registry data — bound the copy
+    for (size i = 0; i < name.len && l < 250; i++) cmd[l++] = (char)name.data[i];
     cmd[l++] = '"'; cmd[l] = 0;
 }
 
