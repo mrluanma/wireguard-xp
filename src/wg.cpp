@@ -7,6 +7,9 @@
  *   wg run <conf>        run a tunnel (foreground; control pipe \\.\pipe\wgxp-<name>)
  *   wg show <name>       query a running tunnel (UAPI dump)
  *   wg down <name>       stop a running tunnel
+ *   wg downall           stop every running tunnel
+ *   wg install-tap       install the tap0901 driver (XP)
+ *   wg bench             loopback throughput smoke test
  */
 
 #include "wgbase.h"

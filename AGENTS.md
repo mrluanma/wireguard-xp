@@ -13,7 +13,8 @@ nullprogram/skeeto coding style
 - `src/wgbase.h` — shared base: `Arena` (dtor-tracking bump allocator), `s8`,
   `Slice`, `bufout`, utf8<->16 helpers, base64, freestanding `mem*`/`strlen`,
   `now_ms`/`mono_ms`.
-- `src/wg.cpp` — `wg.exe`: `genkey|pubkey|selftest|run <conf>|show <name>|down <name>`.
+- `src/wg.cpp` — `wg.exe`: `genkey|pubkey|selftest|run <conf>|show <name>|down <name>|downall|
+install-tap|bench`.
   `run` = TAP (XP) or wintun (Vista+) setup + UDP/device/timer/pipe threads;
   named pipe
   `\\.\pipe\wgxp-<name>` serves UAPI `get=1` / `down=1`.
@@ -63,7 +64,8 @@ nullprogram/skeeto coding style
 - **Wintun backend**: `wintun.dll` + all Vista+ iphlpapi exports resolved via
   `GetProcAddress` at startup — success means wintun, failure means TAP, so
   the same exe runs on XP. Hand-pack `MIB_UNICASTIPADDRESS_ROW` (80B) and
-  `MIB_IPFORWARD_ROW2` (104B) by offset: i686-gcc aligns u64 to 4, MSVC to 8.
+  `MIB_IPFORWARD_ROW2` (104B) by offset; hand-packing keeps the layout
+  compiler-independent (u64 alignment differs between toolchains).
   Wintun routes MUST go through `CreateIpForwardEntry2` — the v1 API rejects
   every on-link row on a wintun NIC (err=160). wintun CI test on
   windows-latest: two adapters peering over 127.0.0.1.
