@@ -603,7 +603,6 @@ struct Peer : PeerCfg {
     i32           tid = 0;
     sockaddr_storage ep = {};     // current endpoint (ep_set when valid)
     b32           ep_set = false;
-    s8            ep_host = {};   // configured "host" (for re-resolve)
     b32           up = false;     // established once
     u64           rx = 0, tx = 0;
     i64           last_hs = 0;    // unix ms of last established
@@ -2016,7 +2015,6 @@ static i32 cmd_run(Conf *c)
                                   p->endpoint.len - colon}
                              : s8{};
             }
-            p->ep_host = host;
             addrinfo *ai = 0;
             u8 hbuf[128];
             if (host.len && host.len < sizeof(hbuf)) {
