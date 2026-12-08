@@ -1675,13 +1675,16 @@ static i32 cidr_rows(const Cidr *cd, MIB_IPFORWARDROW *rows, u32 nexthop, u32 if
 static void find_escape()
 {
     if (G.esc_gw) return;
-    // static, not the shared perm arena: this runs on route_thread, and
-    // arenas are not thread-safe (tables are transient anyway)
-    static struct { DWORD num; MIB_IPFORWARDROW t[512]; } fbuf;
-    static struct { DWORD num; MIB_IPADDRROW    t[64];  } abuf;
-    DWORD len = sizeof(fbuf);
-    MIB_IPFORWARDTABLE *tab = (MIB_IPFORWARDTABLE *)&fbuf;
-    if (GetIpForwardTable(tab, &len, FALSE)) return;
+    // heap, not the shared perm arena: this runs on route_thread, and
+    // arenas are not thread-safe. Size queries first so a route table
+    // bigger than any fixed cap can't starve the escape discovery.
+    DWORD len = 0;
+    if (GetIpForwardTable(0, &len, FALSE) != ERROR_INSUFFICIENT_BUFFER)
+        return;
+    MIB_IPFORWARDTABLE *tab = (MIB_IPFORWARDTABLE *)
+        HeapAlloc(GetProcessHeap(), 0, len);
+    if (!tab) return;
+    if (GetIpForwardTable(tab, &len, FALSE)) { HeapFree(GetProcessHeap(), 0, tab); return; }
     DWORD best = ~0u;
     for (DWORD i = 0; i < tab->dwNumEntries; i++) {
         MIB_IPFORWARDROW *r = tab->table + i;
@@ -1692,12 +1695,17 @@ static void find_escape()
             G.esc_if = r->dwForwardIfIndex;
         }
     }
+    HeapFree(GetProcessHeap(), 0, tab);
     if (!G.esc_gw) return;
     // the escape interface's own address: needed to tell on-link
     // endpoints (which must go direct, not via the gateway)
-    DWORD alen = sizeof(abuf);
-    MIB_IPADDRTABLE *atab = (MIB_IPADDRTABLE *)&abuf;
-    if (GetIpAddrTable(atab, &alen, FALSE)) return;
+    DWORD alen = 0;
+    if (GetIpAddrTable(0, &alen, FALSE) != ERROR_INSUFFICIENT_BUFFER)
+        return;
+    MIB_IPADDRTABLE *atab = (MIB_IPADDRTABLE *)
+        HeapAlloc(GetProcessHeap(), 0, alen);
+    if (!atab) return;
+    if (GetIpAddrTable(atab, &alen, FALSE)) { HeapFree(GetProcessHeap(), 0, atab); return; }
     for (DWORD i = 0; i < atab->dwNumEntries; i++) {
         MIB_IPADDRROW *a = atab->table + i;
         if (a->dwIndex != G.esc_if) continue;
@@ -1705,6 +1713,7 @@ static void find_escape()
         G.esc_mask = ntohl(a->dwMask);
         break;
     }
+    HeapFree(GetProcessHeap(), 0, atab);
 }
 
 static void escape_row(const sockaddr_in *ep, MIB_IPFORWARDROW *r)
