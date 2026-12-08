@@ -78,6 +78,9 @@ struct Arena {
     Dtor *dtors = 0;
 
     Arena(u8 *mem, size len) : beg{mem}, end{mem + len} {}
+    // scoped scratch over the parent's REMAINING space — the parent's
+    // beg is not bumped: it must not alloc until this sub-arena dies,
+    // or the two hand out the same bytes
     Arena(Arena &a) : beg{a.beg}, end{a.end} {}
     void operator=(Arena &) = delete;
 
