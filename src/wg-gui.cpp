@@ -53,7 +53,16 @@ static s8 uapi_call(Arena *a, s8 name, const char *cmd)
     FlushFileBuffers(h);
     u8  *rbuf = alloc<u8>(a, 1 << 16);
     DWORD got = 0;
-    ReadFile(h, rbuf, 1 << 16, &got, 0);
+    // bounded reply wait: a wedged tunnel must not hang the GUI thread
+    for (i32 i = 0; i < 200; i++) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) break;
+        if (avail) {
+            ReadFile(h, rbuf, 1 << 16, &got, 0);
+            break;
+        }
+        Sleep(50);
+    }
     CloseHandle(h);
     return s8{rbuf, (size)got};
 }

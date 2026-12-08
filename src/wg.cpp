@@ -1240,9 +1240,22 @@ static DWORD WINAPI timer_thread(void *)
 
 static void uapi_dump(bufout *b)
 {
-    EnterCriticalSection(&G.lock);
+    // snapshot under the lock, format outside it: holding G.lock for
+    // the whole dump starves packet threads under load, and barging
+    // newcomers can starve this wait almost indefinitely
+    i32 nsnap = G.npeers;                     // immutable after conf parse
+    Peer *snap = (Peer *)HeapAlloc(GetProcessHeap(), 0, nsnap * sizeof(Peer));
     u8 pub[32], kb[44];   // not perm: this runs on every GUI poll
+    i64 tsc;
+    u64 cyc[16], cnt[16];
+    EnterCriticalSection(&G.lock);
     wgt_iface_public(G.iface, pub);
+    if (snap) memcpy(snap, G.peers, nsnap * sizeof(Peer));
+    else nsnap = 0;
+    tsc = G.tsc_per_ms;
+    memcpy(cyc, (void *)prof_cycles, sizeof(cyc));
+    memcpy(cnt, (void *)prof_count, sizeof(cnt));
+    LeaveCriticalSection(&G.lock);
     print(b, "private_key=");
     print(b, b64key(kb, G.conf->priv));
     print(b, "\npublic_key=");
@@ -1250,8 +1263,8 @@ static void uapi_dump(bufout *b)
     print(b, "\nlisten_port=");
     print(b, (i64)G.conf->listen);
     print(b, "\n");
-    for (i32 i = 0; i < G.npeers; i++) {
-        Peer *p = G.peers + i;
+    for (i32 i = 0; i < nsnap; i++) {
+        Peer *p = snap + i;
         print(b, "public_key=");
         print(b, b64key(kb, p->pub));
         print(b, "\nendpoint=");
@@ -1287,19 +1300,19 @@ static void uapi_dump(bufout *b)
         print(b, "\n");
     }
     print(b, "tsc_per_ms=");
-    print(b, (i64)G.tsc_per_ms);
+    print(b, tsc);
     print(b, "\n");
     for (i32 i = 0; i < 16; i++) {
         print(b, "prof_");
         print(b, (i64)i);
         print(b, "=");
-        print(b, (i64)prof_cycles[i]);
+        print(b, (i64)cyc[i]);
         print(b, "/");
-        print(b, (i64)prof_count[i]);
+        print(b, (i64)cnt[i]);
         print(b, "\n");
     }
     print(b, "errno=0\n\n");
-    LeaveCriticalSection(&G.lock);
+    if (snap) HeapFree(GetProcessHeap(), 0, snap);
 }
 
 static DWORD WINAPI pipe_conn(void *arg)
@@ -1363,10 +1376,14 @@ static DWORD WINAPI pipe_thread(void *)
     // the first instance carries FILE_FLAG_FIRST_PIPE_INSTANCE so a
     // second "wg run" on the same conf fails here and quits — two
     // tunnels would silently split the shared UDP port's datagrams and
-    // answer the same pipe. h0 stays open for the process lifetime:
-    // closing it would leave a window for another process to claim
-    // first-instance, and the flag must also be dropped for further
-    // instances since it denies them even in this process.
+    // answer the same pipe. The flag must be dropped for further
+    // instances since it denies them even in this process. h0 is closed
+    // once the first real instance exists: an instance is connectable
+    // the moment it's created, so a client can land on h0 while nothing
+    // ever ConnectNamedPipe's it — it writes fine, then wedges forever
+    // in FlushFileBuffers waiting for a server read that never comes.
+    // Closing h0 only after the next instance exists keeps the pipe
+    // non-empty, so a second process still loses the flag check.
     HANDLE h0 = CreateNamedPipeW(wname,
                                  PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                  PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
@@ -1386,6 +1403,10 @@ static DWORD WINAPI pipe_thread(void *)
         if (h == INVALID_HANDLE_VALUE) {
             tlog("CreateNamedPipe failed\n");
             return 0;
+        }
+        if (h0) {
+            CloseHandle(h0);
+            h0 = 0;
         }
         if (WaitForSingleObject(G.quit, 0) == WAIT_OBJECT_0) {
             CloseHandle(h);
@@ -1420,7 +1441,16 @@ static s8 uapi_call(Arena *a, s8 name, const char *cmd)
     FlushFileBuffers(h);
     u8  *rbuf = alloc<u8>(a, 1 << 16);
     DWORD got = 0;
-    ReadFile(h, rbuf, 1 << 16, &got, 0);
+    // bounded reply wait: a wedged tunnel must not hang show/down callers
+    for (i32 i = 0; i < 200; i++) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) break;
+        if (avail) {
+            ReadFile(h, rbuf, 1 << 16, &got, 0);
+            break;
+        }
+        Sleep(50);
+    }
     CloseHandle(h);
     return s8{rbuf, (size)got};
 }
