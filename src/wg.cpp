@@ -108,33 +108,37 @@ struct Conf {
     i32     npeers = 0;
 };
 
-static u32 parse_ipv4(s8 s, u32 *mask)   // "a.b.c.d[/n]" -> host order; mask defaults /32
+// "a.b.c.d[/n]" -> host order; mask defaults /32. 0 on parse failure.
+static b32 parse_ipv4(s8 s, u32 *ip, u32 *mask)
 {
     u32 v = 0;
     i64 num;
+    *ip = 0;
     *mask = 0xffffffffu;
     size i = 0;
     for (i32 part = 0; part < 4; part++) {
         size j = i;
         while (j < s.len && s.data[j] != '.' && s.data[j] != '/') j++;
-        if (!parse_int(s8{s.data + i, j - i}, &num) || num < 0 || num > 255) return 0;
+        if (!parse_int(s8{s.data + i, j - i}, &num) || num < 0 || num > 255)
+            return false;
         v = v << 8 | (u32)num;
         if (part < 3) {
-            if (j >= s.len || s.data[j] != '.') return 0;
+            if (j >= s.len || s.data[j] != '.') return false;
             i = j + 1;
         } else if (j < s.len && s.data[j] == '/') {
             size k = j + 1;
             while (k < s.len && s.data[k] != ' ' && s.data[k] != ',') k++;
             i64 bits;
             if (!parse_int(s8{s.data + j + 1, k - j - 1}, &bits) || bits < 0 || bits > 32)
-                return 0;
+                return false;
             *mask = bits ? 0xffffffffu << (32 - bits) : 0;
             i = k;
         } else {
             i = j;
         }
     }
-    return v;
+    *ip = v;
+    return true;
 }
 
 // "h:h:...::/plen" -> 16-byte address + prefix len (-1 -> /128).
@@ -173,9 +177,9 @@ static i32 parse_ipv6(s8 s, u8 *n)
                   : ((c | 32) - 'a') < 6 ? (c | 32) - 'a' + 10 : -1;
             if (d < 0) {
                 if (c == '.') {   // trailing a.b.c.d (v4-mapped)
-                    u32 m;
-                    u32 v4 = parse_ipv4(s8{s.data + i, slash - i}, &m);
-                    if (!v4 || ng > 6) return -1;
+                    u32 m, v4 = 0;
+                    if (!parse_ipv4(s8{s.data + i, slash - i}, &v4, &m)
+                        || !v4 || ng > 6) return -1;
                     grp[ng++] = (u16)(v4 >> 16);
                     grp[ng++] = (u16)v4;
                     filled = 1;
@@ -290,7 +294,7 @@ static Conf *parse_conf(Arena *a, s8 path)
                             if (p6 >= 0) c->plen6 = (u8)p6;
                         }
                     } else if (!c->ip) {
-                        c->ip = parse_ipv4(t, &c->mask);
+                        parse_ipv4(t, &c->ip, &c->mask);
                     }
                 }
                 if (!c->ip && !c->plen6) die("no Address\n");
@@ -328,7 +332,8 @@ static Conf *parse_conf(Arena *a, s8 path)
                         }
                     } else if (peer->ncidrs < countof(peer->cidrs)) {
                         Cidr *cd = peer->cidrs + peer->ncidrs;
-                        cd->ip = parse_ipv4(t, &cd->mask);
+                        if (!parse_ipv4(t, &cd->ip, &cd->mask))
+                            die("bad AllowedIPs\n");
                         cd->ip &= cd->mask;
                         peer->ncidrs++;
                     }
@@ -2239,8 +2244,9 @@ static i32 cmd_bench(Arena *a, Slice<s8> args)
         sockaddr_in sa = {};
         sa.sin_family = AF_INET;
         sa.sin_port = htons((u16)port);
-        u32 m;
-        sa.sin_addr.s_addr = htonl(parse_ipv4(args[3], &m));
+        u32 a4, m;
+        if (!parse_ipv4(args[3], &a4, &m)) die("bad ip\n");
+        sa.sin_addr.s_addr = htonl(a4);
         i32 bs = 1 << 20;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&bs, 4);
         if (connect(s, (sockaddr *)&sa, sizeof(sa))) die("connect failed\n");
@@ -2288,8 +2294,9 @@ static i32 cmd_bench(Arena *a, Slice<s8> args)
         sockaddr_in sa = {};
         sa.sin_family = AF_INET;
         sa.sin_port = htons((u16)port);
-        u32 m;
-        sa.sin_addr.s_addr = htonl(parse_ipv4(args[3], &m));
+        u32 a4, m;
+        if (!parse_ipv4(args[3], &a4, &m)) die("bad ip\n");
+        sa.sin_addr.s_addr = htonl(a4);
         u64 total = 0, goal = (u64)mb << 20, pkts = 0;
         i64 t0 = mono_ms();
         while (total < goal) {
