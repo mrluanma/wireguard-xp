@@ -31,16 +31,22 @@ install-tap|bench`.
 
 - Deploy: `scp wg.exe wg-gui.exe xp:C:/wgxp/` (kill running copies first —
   a running exe locks its file: `ssh xp 'taskkill /F /IM wg.exe'`).
+- **Remote shell is Git Bash**, not cmd: use `cat`/`cp`/`rm`, forward-slash
+  paths. `type`/`copy`/`del`/`cmd` builtins don't exist or misfire.
 - **MSYS arg conversion**: XP-side bash rewrites `/<flag>` args into paths —
-  `setup.exe /S` and `cmd /c` silently break. Prefix commands with
-  `export MSYS2_ARG_CONV_EXCL="*"` or use `taskkill -f -im` style flags.
+  `setup.exe /S` and `cmd /c` silently break. The conversion runs on the
+  *remote* side, so the env var must go inside the ssh command:
+  `ssh xp 'export MSYS2_ARG_CONV_EXCL="*"; ...'` (local export is useless),
+  or use `taskkill -f -im` style flags. `cmd /c` through two bash layers is
+  nearly impossible to quote — prefer a foreground `ssh xp 'wg.exe run ...'`
+  in a dedicated shell session for tunnel testing.
 - Keep `wg run` alive across ssh sessions: launch detached —
   `ssh xp 'cmd /c start "" /min C:\WINDOWS\system32\cmd.exe /c "C:\wgxp\wg.exe run C:\wgxp\test.conf > C:\wgxp\run.log 2>&1"'`
   (a plain `ssh xp 'wg run &'` is killed when the session ends).
 - `wg selftest` on XP = full in-process handshake+packet through the FFI.
 - End-to-end vs Alpine (`ssh alpine`, real kernel wg on `wg0` 192.168.64.7:51820):
-  tunnel IPs 10.77.0.1 (alpine) <-> 10.77.0.2 (XP tap). `ping` on XP is BusyBox:
-  `ping -c 3 -W 3 10.77.0.1`.
+  tunnel IPs 10.77.0.1 (alpine) <-> 10.77.0.2 (XP tap). `ping` on XP is the
+  stock one: `ping -n 3 -w 3000 10.77.0.1` (`-c`/`-W` don't exist).
 - Throughput: `tools/iperf3x.exe` (built by `make`, minimal iperf3 client)
   vs stock `iperf3 -s -D` on alpine —
   `ssh xp 'C:/wgxp/iperf3x.exe 10.77.0.1 -t 8'` for upload, append `-R`
