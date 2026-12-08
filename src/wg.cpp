@@ -2308,6 +2308,42 @@ static i32 cmd_down(Arena *a, s8 name)
     return 0;
 }
 
+// send down=1 to every running tunnel: FindFirstFile can list the
+// pipe namespace, but only a bare \\.\pipe\* glob — prefix filtering
+// happens here (case-insensitive; pipe names are). Used by the
+// installer before taskkill so tunnels get a chance to undo routes/DNS.
+static i32 cmd_downall(Arena *a)
+{
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW(L"\\\\.\\pipe\\*", &fd);
+    i32 n = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            s8 name = fromwide(a, fd.cFileName,
+                               (size)lstrlenW(fd.cFileName));
+            if (name.len < 5) continue;
+            b32 ours = 1;
+            for (i32 i = 0; i < 5; i++) {
+                u8 c = name.data[i];
+                if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (c != (u8)"wgxp-"[i]) { ours = 0; break; }
+            }
+            if (!ours) continue;
+            s8 reply = uapi_call(a, s8{name.data + 5, name.len - 5},
+                                 "down=1\n\n");
+            if (reply.data) {
+                print(out, "tunnel ");
+                print(out, s8{name.data + 5, name.len - 5});
+                print(out, " stopped\n");
+                n++;
+            }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    flush(out);
+    return n ? 0 : 1;
+}
+
 static void bench_report(s8 what, u64 bytes, i64 t0)
 {
     i64 ms = mono_ms() - t0;
@@ -2659,7 +2695,7 @@ extern "C" void mainCRTStartup(void)
 
     Slice<s8> args = getargs(perm);
     if (args.len < 2) {
-        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>|install-tap <inf> [hwid] [force]\n");
+        print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>|downall|install-tap <inf> [hwid] [force]\n");
         flush(err);
         ExitProcess(1);
     }
@@ -2675,6 +2711,8 @@ extern "C" void mainCRTStartup(void)
         ExitProcess(cmd_show(perm, args[2]));
     } else if (cmd == "down" && args.len > 2) {
         ExitProcess(cmd_down(perm, args[2]));
+    } else if (cmd == "downall") {
+        ExitProcess(cmd_downall(perm));
     } else if (cmd == "install-tap" && args.len > 2) {
         s8 hwid = args.len > 3 ? args[3] : s8{(u8 *)"tap0901", 7};
         bool force = args.len > 4 && args[4] == "force";

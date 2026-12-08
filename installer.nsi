@@ -14,12 +14,17 @@ XPStyle on
 
 Function .onInit
     SetShellVarContext all
-    ; running copies lock their files for overwrite/delete
+    ; stop tunnels gracefully first (down undoes routes/DNS); taskkill
+    ; then catches stragglers whose files would lock for overwrite
+    IfFileExists "$INSTDIR\wg.exe" 0 +2
+        ExecWait '"$INSTDIR\wg.exe" downall'
     ExecWait 'taskkill /F /IM wg.exe /IM wg-gui.exe'
 FunctionEnd
 
 Function un.onInit
     SetShellVarContext all
+    IfFileExists "$INSTDIR\wg.exe" 0 +2
+        ExecWait '"$INSTDIR\wg.exe" downall'
     ExecWait 'taskkill /F /IM wg.exe /IM wg-gui.exe'
 FunctionEnd
 
