@@ -96,7 +96,11 @@ T *raw_alloc(Arena *a, size count = 1)
 {
     size objsize = sizeof(T);
     size pad     = -(uptr)a->beg & (alignof(T) - 1);
-    if (count >= (size)(a->end - a->beg - pad) / objsize) {
+    size avail   = (size)(a->end - a->beg);
+    // pad > avail wraps avail-pad negative -> (size) of it is huge and
+    // the OOM check misfires into a write past `end`; and `>` lets an
+    // exact fit succeed instead of spinning on the last legal alloc
+    if (pad >= avail || count > (avail - pad) / objsize) {
         // OOM policy: the caller's arena is sized to never get here.
         for (;;) {}
     }
