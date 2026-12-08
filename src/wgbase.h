@@ -91,6 +91,8 @@ struct Arena {
     }
 };
 
+static void oom_fail(size want, size have);   // defined after bufout
+
 template<typename T>
 T *raw_alloc(Arena *a, size count = 1)
 {
@@ -99,11 +101,9 @@ T *raw_alloc(Arena *a, size count = 1)
     size avail   = (size)(a->end - a->beg);
     // pad > avail wraps avail-pad negative -> (size) of it is huge and
     // the OOM check misfires into a write past `end`; and `>` lets an
-    // exact fit succeed instead of spinning on the last legal alloc
-    if (pad >= avail || count > (avail - pad) / objsize) {
-        // OOM policy: the caller's arena is sized to never get here.
-        for (;;) {}
-    }
+    // exact fit succeed instead of failing on the last legal alloc
+    if (pad >= avail || count > (avail - pad) / objsize)
+        oom_fail(count * objsize, avail);
     void *r = a->beg + pad;
     a->beg += pad + count * objsize;
     return new (r) T[count]{};
@@ -279,6 +279,22 @@ static void print(bufout *b, i64 v)
 static void print(bufout *b, u64 v) { print(b, (i64)v); }
 
 static void print(bufout *b, const char *s) { print(b, s8{(u8 *)s, (size)strlen(s)}); }
+
+// arena OOM policy: arenas are sized to never get here — when one does,
+// die loudly on stderr. A silent spin reads as a live process doing
+// nothing (and the GUI just freezes with no diagnostic).
+static void oom_fail(size want, size have)
+{
+    u8 msg[128];
+    bufout b = {msg, 0, sizeof(msg), GetStdHandle(STD_ERROR_HANDLE)};
+    print(&b, "fatal: arena out of memory, wanted ");
+    print(&b, (i64)want);
+    print(&b, "B, have ");
+    print(&b, (i64)have);
+    print(&b, "B\n");
+    flush(&b);
+    ExitProcess(1);
+}
 
 // ---------------------------------------------------------------------------
 // utf8 <-> utf16 (for *W APIs)
