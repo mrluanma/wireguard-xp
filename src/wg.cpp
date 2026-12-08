@@ -450,7 +450,9 @@ static HANDLE tap_open(s8 guid)
         u8 buf[64];
         size n = 0;
         memcpy(buf, "\\\\.\\Global\\", 11); n = 11;
-        memcpy(buf + n, guid.data, guid.len); n += guid.len;
+        // guid is registry data — cap at what's left
+        size gl = guid.len < 48 ? guid.len : 48;
+        memcpy(buf + n, guid.data, gl); n += gl;
         memcpy(buf + n, ".tap", 4); n += 4;
         path = s8{buf, n};
         HANDLE h = CreateFileW(towide(perm, path), GENERIC_READ | GENERIC_WRITE,
@@ -465,9 +467,11 @@ static void regpath_guid(wchar_t *key, const wchar_t *pre, s8 guid,
                          const wchar_t *post)
 {
     i32 l = 0;
-    while (*pre) key[l++] = *pre++;
-    for (size i = 0; i < guid.len; i++) key[l++] = (wchar_t)guid.data[i];
-    while (*post) key[l++] = *post++;
+    while (*pre && l < 240) key[l++] = *pre++;
+    // guid is registry data — leave room for post + NUL (callers: 256)
+    for (size i = 0; i < guid.len && l < 240; i++)
+        key[l++] = (wchar_t)guid.data[i];
+    while (*post && l < 255) key[l++] = *post++;
     key[l] = 0;
 }
 
@@ -506,7 +510,9 @@ static b32 tap_set_mtu(s8 guid, u32 mtu)
         while (*svc) pkey[l++] = *svc++;
         const wchar_t *mid = L"\\Parameters\\Interfaces\\";
         while (*mid) pkey[l++] = *mid++;
-        for (size i = 0; i < guid.len; i++) pkey[l++] = (wchar_t)guid.data[i];
+        // guid is registry data — cap (pkey is 192, prefix is ~64)
+        for (size i = 0; i < guid.len && l < 180; i++)
+            pkey[l++] = (wchar_t)guid.data[i];
         pkey[l] = 0;
         if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, pkey, 0, KEY_ALL_ACCESS, &k)) {
             RegSetValueExW(k, L"MTU", 0, REG_SZ, (LPBYTE)wmtu,
@@ -1619,8 +1625,9 @@ static void set_dns(s8 guid, s8 dns)
     if (!n) return;
     flat[--n] = 0;
     wchar_t key[256];
-    lstrcpyW(key, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\");
-    lstrcatW(key, towide(perm, guid));
+    regpath_guid(key,
+        L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
+        guid, L"");
     HKEY k;
     if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, 0, 0, KEY_ALL_ACCESS, 0, &k, 0)) {
         // stash the prior NameServer so restore_dns can put it back
@@ -1638,8 +1645,9 @@ static void set_dns(s8 guid, s8 dns)
 static void restore_dns(s8 guid)
 {
     wchar_t key[256];
-    lstrcpyW(key, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\");
-    lstrcatW(key, towide(perm, guid));
+    regpath_guid(key,
+        L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
+        guid, L"");
     HKEY k;
     if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS, &k)) {
         if (G.dns_old.len)
