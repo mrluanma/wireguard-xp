@@ -137,9 +137,9 @@ static u32 parse_ipv4(s8 s, u32 *mask)   // "a.b.c.d[/n]" -> host order; mask de
     return v;
 }
 
-// "h:h:...::/plen" -> 16-byte network + prefix len (plen=-1 -> /128,
-// mask bits left of plen zeroed). Returns plen6 in *plen, net in n;
-// -1 on parse failure.
+// "h:h:...::/plen" -> 16-byte address + prefix len (-1 -> /128).
+// The address keeps its host bits; callers wanting a network call
+// mask6(). Returns plen, or -1 on parse failure.
 static i32 parse_ipv6(s8 s, u8 *n)
 {
     memset(n, 0, 16);
@@ -207,10 +207,14 @@ static i32 parse_ipv6(s8 s, u8 *n)
         ng = 8;
     }
     for (i32 k = 0; k < 8; k++) { n[2*k] = (u8)(grp[k] >> 8); n[2*k+1] = (u8)grp[k]; }
-    // zero bits right of plen, leave plen for caller in n[16..] convention:
-    i32 b = (i32)plen;
-    for (i32 bit = b; bit < 128; bit++) n[bit >> 3] &= (u8)~(0x80 >> (bit & 7));
     return (i32)plen;
+}
+
+// zero the bits right of plen: turn an address into its network
+static void mask6(u8 *n, i32 plen)
+{
+    for (i32 bit = plen; bit < 128; bit++)
+        n[bit >> 3] &= (u8)~(0x80 >> (bit & 7));
 }
 
 // uncompressed "xxxx:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx" for netsh
@@ -316,7 +320,11 @@ static Conf *parse_conf(Arena *a, s8 path)
                         if (peer->ncidrs6 < countof(peer->cidrs6)) {
                             Cidr6 *c6 = peer->cidrs6 + peer->ncidrs6;
                             i32 p6 = parse_ipv6(t, c6->net);
-                            if (p6 >= 0) { c6->plen = (u8)p6; peer->ncidrs6++; }
+                            if (p6 >= 0) {
+                                mask6(c6->net, p6);
+                                c6->plen = (u8)p6;
+                                peer->ncidrs6++;
+                            }
                         }
                     } else if (peer->ncidrs < countof(peer->cidrs)) {
                         Cidr *cd = peer->cidrs + peer->ncidrs;
