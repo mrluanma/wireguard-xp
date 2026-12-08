@@ -720,9 +720,11 @@ struct Peer : PeerCfg {
     u64           rx = 0, tx = 0;
     i64           last_hs = 0;    // unix ms of last established
     b32           esc_ours = 0;   // we added the v4 escape route
+    u32           esc_addr = 0;   // ...for this endpoint (host order)
     u32           esc6_if = 0;    // ifindex of installed v6 escape route
     b32           esc6_gwd = 0;   // ... via esc6_gw (vs on-link direct)
     b32           esc6_ours = 0;  // we added it (vs pre-existing)
+    u8            esc6_addr[16];  // ...for this endpoint
 };
 
 struct Tun {
@@ -2026,24 +2028,41 @@ static DWORD WINAPI route_thread(void *)
             u32 eph = ep.ss_family == AF_INET
                     ? ntohl(((sockaddr_in *)&ep)->sin_addr.s_addr) : 0;
             if (eph && (eph >> 24) != 127 && G.esc_gw) {   // no /32 for loopback
+                // roamed? the old endpoint's /32 would leak forever
+                if (p->esc_ours && p->esc_addr != eph) {
+                    sockaddr_in oe = {};
+                    oe.sin_family = AF_INET;
+                    oe.sin_addr.s_addr = htonl(p->esc_addr);
+                    MIB_IPFORWARDROW old;
+                    escape_row(&oe, &old);
+                    DeleteIpForwardEntry(&old);
+                    p->esc_ours = 0;
+                }
                 MIB_IPFORWARDROW r;
                 escape_row((sockaddr_in *)&ep, &r);
                 DWORD gle = CreateIpForwardEntry(&r);
-                if (!gle) p->esc_ours = 1;
+                if (!gle) { p->esc_ours = 1; p->esc_addr = eph; }
                 else if (gle != ERROR_OBJECT_ALREADY_EXISTS) {
                     allok = 0;
                     if (tries == 0) tlog_err("escape route failed", gle);
                 }
-            } else if (G.wt_sess && ep.ss_family == AF_INET6
-                       && !p->esc6_if) {
+            } else if (G.wt_sess && ep.ss_family == AF_INET6) {
                 // v6 endpoint escape (Vista+ only — XP has no v6 route
                 // API). Link-local is on-link on its scope; an address
                 // under a LAN on-link prefix goes direct; anything else
                 // needs the v6 default gateway
                 const sockaddr_in6 *e6 = (const sockaddr_in6 *)&ep;
                 const u8 *a = e6->sin6_addr.u.Byte;
+                // roamed? drop the escape for the previous endpoint
+                if (p->esc6_if && memcmp(p->esc6_addr, a, 16)) {
+                    u8 old[112];
+                    escape6_row(old, p->esc6_addr, p->esc6_if,
+                                p->esc6_gwd ? G.esc6_gw : 0);
+                    wt.delete_fwd2(old);
+                    p->esc6_if = 0;
+                }
                 b32 loop6 = !memcmp(a, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1", 16);
-                if (!loop6) {
+                if (!loop6 && !p->esc6_if) {
                     u32 ifx = 0; b32 gwd = 0;
                     if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)
                         ifx = e6->sin6_scope_id ? e6->sin6_scope_id
@@ -2058,6 +2077,7 @@ static DWORD WINAPI route_thread(void *)
                             p->esc6_if = ifx;
                             p->esc6_gwd = gwd;
                             p->esc6_ours = !gle;
+                            memcpy(p->esc6_addr, a, 16);
                         } else {
                             allok = 0;
                             if (!tries) tlog_err("v6 escape route failed",
@@ -2380,15 +2400,16 @@ static i32 cmd_run(Conf *c)
     if (G.if_index) {
         for (i32 i = 0; i < c->npeers; i++) {
             if (G.peers[i].esc_ours) {
+                sockaddr_in oe = {};
+                oe.sin_family = AF_INET;
+                oe.sin_addr.s_addr = htonl(G.peers[i].esc_addr);
                 MIB_IPFORWARDROW r;
-                escape_row((sockaddr_in *)&G.peers[i].ep, &r);
+                escape_row(&oe, &r);
                 DeleteIpForwardEntry(&r);
             }
             if (G.peers[i].esc6_ours) {
                 u8 row[112];
-                escape6_row(row,
-                            ((const sockaddr_in6 *)&G.peers[i].ep)
-                                ->sin6_addr.u.Byte,
+                escape6_row(row, G.peers[i].esc6_addr,
                             G.peers[i].esc6_if,
                             G.peers[i].esc6_gwd ? G.esc6_gw : 0);
                 wt.delete_fwd2(row);
