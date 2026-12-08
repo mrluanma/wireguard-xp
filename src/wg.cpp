@@ -305,16 +305,21 @@ static Conf *parse_conf(Arena *a, s8 path)
                     if (v6) {
                         if (!c->plen6) {
                             i32 p6 = parse_ipv6(t, c->ip6);
-                            if (p6 >= 0) c->plen6 = (u8)p6;
+                            if (p6 < 0) die("bad Address\n");
+                            c->plen6 = (u8)p6;
                         }
                     } else if (!c->ip) {
-                        parse_ipv4(t, &c->ip, &c->mask);
+                        if (!parse_ipv4(t, &c->ip, &c->mask))
+                            die("bad Address\n");
                     }
                 }
                 if (!c->ip && !c->plen6) die("no Address\n");
             } else if (key == "ListenPort") {
-                i64 v; if (parse_int(val, &v) && v > 0 && v < 65536)
-                    c->listen = (u32)v;
+                i64 v;
+                // 0 = ephemeral (stock wg semantics), else 1..65535
+                if (!parse_int(val, &v) || v < 0 || v > 65535)
+                    die("bad ListenPort\n");
+                c->listen = (u32)v;
             } else if (key == "MTU") {
                 i64 v; if (parse_int(val, &v) && v >= 68 && v <= 9000)
                     c->mtu = (u32)v;
@@ -322,7 +327,9 @@ static Conf *parse_conf(Arena *a, s8 path)
             } else if (key == "DNS") {
                 c->dns = copy(a, val);
             } else if (key == "Adapter") {
-                i64 v; if (parse_int(val, &v) && v >= 0) c->adapter = (u32)v;
+                i64 v;
+                if (!parse_int(val, &v) || v < 0) die("bad Adapter\n");
+                c->adapter = (u32)v;
             }
         } else {      // [Peer]
             if (key == "PublicKey") {
@@ -359,8 +366,10 @@ static Conf *parse_conf(Arena *a, s8 path)
                     }
                 }
             } else if (key == "PersistentKeepalive") {
-                i64 v; if (parse_int(val, &v) && v > 0 && v < 65536)
-                    peer->keepalive = (u32)v;
+                i64 v;
+                if (!parse_int(val, &v) || v < 0 || v > 65535)
+                    die("bad PersistentKeepalive\n");
+                peer->keepalive = (u32)v;
             }
         }
     }
