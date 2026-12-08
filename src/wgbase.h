@@ -352,13 +352,78 @@ static s8 slurp(Arena *a, const wchar_t *path)
     return s8{buf, (size)got};
 }
 
-// unix epoch milliseconds
+// unix epoch milliseconds, but never backwards. sanstun feeds this to
+// both its protocol timers and the TAI64N handshake stamp; a backwards
+// wall step (NTP correction, dead CMOS) would stall timers and get
+// handshakes replay-rejected. Anchor wall time to QPC once, resync only
+// on FORWARD steps (harmless — stamps stay ahead of the peer's last
+// seen), and clamp each call strictly above the last return so equal
+// millisecond values can never produce equal stamps.
 static i64 now_ms()
 {
+    static volatile i64 off  = (i64)1 << 62;   // unset sentinel
+    static volatile i64 last = 0;
+    static volatile i64 loaded = 0, next_save = 0;
+
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     u64 t = (u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
-    return (i64)(t / 10000) - 11644473600000LL;
+    i64 w = (i64)(t / 10000);
+
+    LARGE_INTEGER f, c;
+    i64 m = (i64)GetTickCount();
+    if (QueryPerformanceFrequency(&f) && f.QuadPart
+        && QueryPerformanceCounter(&c))
+        m = (i64)(c.QuadPart * 1000 / f.QuadPart);
+
+    // recover the floor: a process restarted while the clock is still
+    // behind (dead CMOS) must keep stamps ahead of what peers accepted —
+    // and the anchor must move up to it too, or the clamp below only
+    // advances +1ms per call and timers crawl for the whole gap
+    if (!InterlockedCompareExchange64(&loaded, 0, 0)) {
+        HKEY k;
+        if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WireGuardXP",
+                           0, KEY_READ, &k)) {
+            u64 sv = 0; DWORD sz = sizeof(sv), ty = 0;
+            if (!RegQueryValueExW(k, L"LastStamp", 0, &ty, (LPBYTE)&sv, &sz)
+                && ty == REG_QWORD && sz == sizeof(sv)) {
+                InterlockedCompareExchange64(&last, (i64)sv, 0);
+                off = (i64)sv - m;
+            }
+            RegCloseKey(k);
+        }
+        InterlockedCompareExchange64(&loaded, 1, 0);
+    }
+
+    i64 o = InterlockedCompareExchange64(&off, 0, 0);
+    if (o == (i64)1 << 62)
+        InterlockedCompareExchange64(&off, w - m, o);
+    o = InterlockedCompareExchange64(&off, 0, 0);
+
+    i64 v = m + o;
+    if (w > v) {                                 // forward step: re-anchor
+        InterlockedCompareExchange64(&off, w - m, o);
+        v = w;
+    }
+    for (;;) {
+        i64 cur = InterlockedCompareExchange64(&last, 0, 0);
+        i64 nv = v > cur ? v : cur + 1;
+        if (InterlockedCompareExchange64(&last, nv, cur) == cur) {
+            if (nv >= next_save) {
+                next_save = nv + 30000;
+                HKEY k;
+                if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                                     L"SOFTWARE\\WireGuardXP", 0, 0, 0,
+                                     KEY_ALL_ACCESS, 0, &k, 0)) {
+                    u64 sv = (u64)nv;
+                    RegSetValueExW(k, L"LastStamp", 0, REG_QWORD,
+                                   (LPBYTE)&sv, 8);
+                    RegCloseKey(k);
+                }
+            }
+            return nv - 11644473600000LL;
+        }
+    }
 }
 
 static i64 mono_ms() { return (i64)GetTickCount(); }

@@ -1346,8 +1346,17 @@ static void uapi_dump(bufout *b)
     u64 cyc[16], cnt[16];
     EnterCriticalSection(&G.lock);
     wgt_iface_public(G.iface, pub);
-    if (snap) memcpy(snap, G.peers, nsnap * sizeof(Peer));
-    else nsnap = 0;
+    if (snap) {
+        memcpy(snap, G.peers, nsnap * sizeof(Peer));
+        i64 now = now_ms();
+        for (i32 i = 0; i < nsnap; i++) {
+            // Established fires only for the FIRST session; the
+            // handshake-age timer ticks on every completion, rekey
+            // included — turn it into the epoch the field carries
+            i64 age = wgt_handshake_age_ms(G.iface, (u32)snap[i].tid, now);
+            snap[i].last_hs = age >= 0 ? now - age : 0;
+        }
+    } else nsnap = 0;
     tsc = G.tsc_per_ms;
     memcpy(cyc, (void *)prof_cycles, sizeof(cyc));
     memcpy(cnt, (void *)prof_count, sizeof(cnt));
