@@ -867,8 +867,11 @@ static DWORD WINAPI udpw_thread(void *)
 static void udp_send(Peer *p, const sockaddr_storage *to, const u8 *data,
                      i32 len, PendQ *pq)
 {
-    if (len <= (i32)sizeof(uq.data[0])) pend_put(pq, to, data, (u32)len, 0);
-    p->tx += len;
+    // only count what actually goes on the wire
+    if (len <= (i32)sizeof(uq.data[0])) {
+        pend_put(pq, to, data, (u32)len, 0);
+        p->tx += len;
+    }
 }
 
 static void drain_events(Peer *p, PendQ *pq)
