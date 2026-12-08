@@ -175,8 +175,9 @@ static i32 parse_ipv6(s8 s, u8 *n)
         u32 v = 0, filled = 0;
         while (j < slash && s.data[j] != ':') {
             i32 c = s.data[j++];
+            i32 lo = (c | 32) - 'a';
             i32 d = (c - '0') < 10 ? c - '0'
-                  : ((c | 32) - 'a') < 6 ? (c | 32) - 'a' + 10 : -1;
+                  : (lo >= 0 && lo < 6) ? lo + 10 : -1;
             if (d < 0) {
                 if (c == '.') {   // trailing a.b.c.d (v4-mapped)
                     u32 m, v4 = 0;
@@ -205,6 +206,9 @@ static i32 parse_ipv6(s8 s, u8 *n)
     }
     if (i != slash) return -1;
     if (dbl < 0 && ng != 8) return -1;
+    // "::" must compress at least one group: 8 named groups + "::" is
+    // malformed, and 9 would memmove below grp[0]
+    if (dbl >= 0 && ng > 7) return -1;
     // splice "::" gap
     if (dbl >= 0) {
         i32 tail = ng - dbl;
