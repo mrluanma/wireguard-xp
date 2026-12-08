@@ -284,6 +284,10 @@ static Conf *parse_conf(Arena *a, s8 path)
             if (sec == "Peer") {
                 if (c->npeers == countof(c->peers)) die("too many peers\n");
                 peer = c->peers + c->npeers++;
+            } else if (!(sec == "Interface")) {
+                // unknown-section keys used to parse in Interface scope:
+                // "[Foo]\nAddress=x" would silently set the tunnel addr
+                die("unknown section\n");
             }
             continue;
         }
