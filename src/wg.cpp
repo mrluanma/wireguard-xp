@@ -1627,8 +1627,8 @@ static void v6_route_cmd(char *cmd, const char *op, const u8 *m, u8 p, s8 name)
 // /128 installs as its two (plen+1) halves: strictly-longer prefixes are
 // the only reliable way to outrank same-length RA-learned (RIO) routes
 // on the LAN interface — and a /0 likewise becomes ::/1 + 8000::/1.
-// add is delete-then-add so retries stay idempotent; returns the last
-// netsh exit code.
+// add is delete-then-add so retries stay idempotent; returns the first
+// nonzero netsh exit code.
 static i32 v6_route(s8 name, const u8 *net, u8 plen, b32 add)
 {
     u8 m[16];
@@ -1643,7 +1643,8 @@ static i32 v6_route(s8 name, const u8 *net, u8 plen, b32 add)
             netsh6(cmd);
         }
         v6_route_cmd(cmd, add ? "add route " : "delete route ", m, p, name);
-        rc = netsh6(cmd);
+        i32 r = netsh6(cmd);
+        if (r) rc = r;   // a failed first half must not be masked by the second
     }
     return rc;
 }
