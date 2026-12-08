@@ -754,6 +754,7 @@ struct Tun {
     b32        v6ready;           // v6 stack up + address assigned
     s8         dns_old = {};      // NameServer before set_dns (absent = delete)
     HANDLE     quit;              // event: set to stop
+    HANDLE     roam;              // endpoint moved -> routes need re-check
     u64        tsc_per_ms;        // calibrated rdtsc rate
     CRITICAL_SECTION lock;
     s8         log[32];
@@ -1234,6 +1235,7 @@ static DWORD WINAPI udp_loop(void *arg)
                     if (!ep_same(&p->ep, &from)) {
                         p->ep = from;
                         p->ep_set = true;
+                        SetEvent(G.roam);
                     }
                     p->rx += n;
                     if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len, &pend);
@@ -1970,8 +1972,14 @@ static void escape6_row(u8 *r, const u8 *addr, u32 ifidx, const u8 *gw)
 // wg down/up refreshes it
 static DWORD WINAPI route_thread(void *)
 {
-    for (i32 tries = 0; tries <= 240; tries++) {
-        if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
+    i32 allok = 0;
+    for (i32 tries = 0;; tries++) {
+        // roam sets G.roam for an immediate pass; otherwise poll —
+        // faster while still converging, slower once settled
+        HANDLE ws[2] = {G.quit, G.roam};
+        DWORD w = WaitForMultipleObjects(2, ws, FALSE,
+                                         tries < 240 ? 250 : 2000);
+        if (w == WAIT_OBJECT_0) return 0;
         // retry inside the loop: the default route may land with DHCP
         // after we start (both calls early-out once their gateway is
         // known, so the repeat cost is a table dump)
@@ -1983,7 +1991,7 @@ static DWORD WINAPI route_thread(void *)
         if (!idx) continue;
         if (!G.if_index) netsh_mtu(idx, G.conf->mtu);   // covers XP's v6
         G.if_index = idx;
-        i32 allok = 1;
+        allok = 1;
         if (G.conf->plen6 && !G.v6ready) {
             if (G.wt_sess) {
                 // Vista+: real API, no stack install needed
@@ -2006,7 +2014,10 @@ static DWORD WINAPI route_thread(void *)
                 if (!rc) {
                     G.v6ready = true;
                 } else {
-                    netsh6("install");
+                    // bound the install spawning: this used to exit the
+                    // loop at 240 tries, but the thread must stay alive
+                    // for roams — retry installs ~10s apart instead
+                    if (!(tries % 40)) netsh6("install");
                     static b32 logged;
                     if (!logged) {
                         logged = true;
@@ -2140,10 +2151,9 @@ static DWORD WINAPI route_thread(void *)
                 }
             }
         }
-        if (allok) return 0;
+        if (allok) continue;
+        if (tries == 240) tlog("route add timed out\n");
     }
-    tlog("route add timed out\n");
-    return 0;
 }
 
 static i32 cmd_run(Conf *c)
@@ -2156,6 +2166,7 @@ static i32 cmd_run(Conf *c)
     InitializeCriticalSection(&uqlock);
     InitializeCriticalSection(&tqlock);
     G.quit = CreateEventW(0, TRUE, FALSE, 0);
+    G.roam = CreateEventW(0, FALSE, FALSE, 0);
     G.conf = c;
 
     // tunnel device: wintun when its DLL resolves (Vista+), else TAP
