@@ -778,6 +778,7 @@ struct Tun {
     u64        tsc_per_ms;        // calibrated rdtsc rate
     CRITICAL_SECTION lock;
     s8         log[32];
+    u8         logmem[32][160];    // inline storage: ring must not eat perm
     i32        log_head = 0, log_len = 0;
 };
 
@@ -800,7 +801,10 @@ static void tlog_err(const char *what, DWORD gle)
 static void tlog(s8 msg)
 {
     EnterCriticalSection(&G.lock);
-    G.log[G.log_head] = copy(perm, msg);
+    u8 *slot = G.logmem[G.log_head];
+    size n = msg.len < sizeof(G.logmem[0]) ? msg.len : sizeof(G.logmem[0]);
+    memcpy(slot, msg.data, n);
+    G.log[G.log_head] = s8{slot, n};
     G.log_head = (G.log_head + 1) % countof(G.log);
     if (G.log_len < countof(G.log)) G.log_len++;
     LeaveCriticalSection(&G.lock);
