@@ -100,6 +100,7 @@ struct Conf {
     s8      name;
     u8      priv[32];
     u32     listen = 0;
+    u32     mtu = 1420;           // wireguard's canonical MTU
     u32     ip = 0, mask = 0;
     u8      ip6[16];              // tunnel v6 address; plen6==0 -> none
     u8      plen6 = 0;
@@ -305,6 +306,10 @@ static Conf *parse_conf(Arena *a, s8 path)
             } else if (key == "ListenPort") {
                 i64 v; if (parse_int(val, &v) && v > 0 && v < 65536)
                     c->listen = (u32)v;
+            } else if (key == "MTU") {
+                i64 v; if (parse_int(val, &v) && v >= 68 && v <= 9000)
+                    c->mtu = (u32)v;
+                else die("bad MTU\n");
             } else if (key == "DNS") {
                 c->dns = copy(a, val);
             } else if (key == "Adapter") {
@@ -426,6 +431,91 @@ static HANDLE tap_open(s8 guid)
                                FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, 0);
         return h;
     }
+}
+
+// build HKLM root key path: "pre" + guid + "post" -> key (wide)
+static void regpath_guid(wchar_t *key, const wchar_t *pre, s8 guid,
+                         const wchar_t *post)
+{
+    i32 l = 0;
+    while (*pre) key[l++] = *pre++;
+    for (size i = 0; i < guid.len; i++) key[l++] = (wchar_t)guid.data[i];
+    while (*post) key[l++] = *post++;
+    key[l] = 0;
+}
+
+// set the TAP adapter's MTU. XP exposes no knob for a live interface's
+// v4 MTU (netsh "interface ip" lacks `set interface` before Vista), so:
+// persist what TCP/IP and the miniport read at bind, then DICS_DISABLE/
+// DICS_ENABLE the devnode to force a rebind. Runs BEFORE tap_open so no
+// handle is stranded by the bounce.
+static void tap_set_mtu(s8 guid, u32 mtu)
+{
+    wchar_t key[256];
+    HKEY k;
+    regpath_guid(key,
+        L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
+        guid, L"");
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS, &k)) {
+        RegSetValueExW(k, L"MTU", 0, REG_DWORD, (LPBYTE)&mtu, 4);
+        RegCloseKey(k);
+    }
+    // driver-side value (read by the miniport at device start); only
+    // under services that actually exist on this box
+    wchar_t wmtu[8];
+    {
+        i32 n = 0;
+        for (u32 m = mtu; m; m /= 10) n++;
+        if (!n) wmtu[n++] = '0';
+        for (u32 m = mtu, i = n; m; m /= 10) wmtu[--i] = (wchar_t)('0' + m % 10);
+        wmtu[n] = 0;
+    }
+    for (i32 s = 0; s < 2; s++) {
+        const wchar_t *svc = s ? L"tap0801" : L"tap0901";
+        wchar_t pkey[192];
+        i32 l = 0;
+        const wchar_t *pre = L"SYSTEM\\CurrentControlSet\\Services\\";
+        while (*pre) pkey[l++] = *pre++;
+        while (*svc) pkey[l++] = *svc++;
+        const wchar_t *mid = L"\\Parameters\\Interfaces\\";
+        while (*mid) pkey[l++] = *mid++;
+        for (size i = 0; i < guid.len; i++) pkey[l++] = (wchar_t)guid.data[i];
+        pkey[l] = 0;
+        if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, pkey, 0, KEY_ALL_ACCESS, &k)) {
+            RegSetValueExW(k, L"MTU", 0, REG_SZ, (LPBYTE)wmtu,
+                           (DWORD)(lstrlenW(wmtu) + 1) * 2);
+            RegCloseKey(k);
+        }
+    }
+
+    // bounce: PnpInstanceID lives under the Network Connection key
+    regpath_guid(key,
+        L"SYSTEM\\CurrentControlSet\\Control\\Network\\"
+        L"{4D36E972-E325-11CE-BFC1-08002BE10318}\\",
+        guid, L"\\Connection");
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &k)) return;
+    wchar_t pnp[128];
+    DWORD plen = sizeof(pnp), ty = 0;
+    LONG r = RegQueryValueExW(k, L"PnpInstanceID", 0, &ty, (LPBYTE)pnp, &plen);
+    RegCloseKey(k);
+    if (r || ty != REG_SZ) return;
+    HDEVINFO hdi = SetupDiCreateDeviceInfoList(0, 0);
+    if (hdi == INVALID_HANDLE_VALUE) return;
+    SP_DEVINFO_DATA d = {sizeof(d)};
+    if (SetupDiOpenDeviceInfoW(hdi, pnp, 0, 0, &d)) {
+        for (i32 i = 0; i < 2; i++) {
+            SP_PROPCHANGE_PARAMS p = {};
+            p.ClassInstallHeader.cbSize = sizeof(p.ClassInstallHeader);
+            p.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+            p.StateChange = i ? DICS_ENABLE : DICS_DISABLE;
+            p.Scope = DICS_FLAG_GLOBAL;
+            SetupDiSetClassInstallParamsW(hdi, &d, &p.ClassInstallHeader,
+                                          sizeof(p));
+            SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdi, &d);
+            Sleep(400);
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hdi);
 }
 
 static b32 tap_ioctl(HANDLE tap, DWORD code, void *in, DWORD inlen, void *outb, DWORD outlen)
@@ -1573,13 +1663,15 @@ static s8 if_name(Arena *a, s8 guid)
     return fromwide(a, name, len / 2 - 1);
 }
 
-// netsh interface ipv6 <args> — spawn and wait; returns exit code
-static i32 netsh6(const char *args)
+// netsh interface <ctx> <args> — spawn and wait; returns exit code
+static i32 netsh_ctx(const char *ctx, const char *args)
 {
     char cmd[512];
     i32 l = 0;
-    const char *p = "netsh.exe interface ipv6 ";
+    const char *p = "netsh.exe interface ";
     while (*p && l < 500) cmd[l++] = *p++;
+    while (*ctx && l < 500) cmd[l++] = *ctx++;
+    if (l < 500) cmd[l++] = ' ';
     while (*args && l < 500) cmd[l++] = *args++;
     cmd[l] = 0;
     STARTUPINFOA si = {}; si.cb = sizeof(si);
@@ -1593,6 +1685,36 @@ static i32 netsh6(const char *args)
     GetExitCodeProcess(pi.hProcess, &rc);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (i32)rc;
+}
+static i32 netsh6(const char *args) { return netsh_ctx("ipv6", args); }
+
+// MTU on the interface's ip interfaces: netsh set interface works on
+// every NT6 stack (ipv4+ipv6) and on XP's ipv6; XP's v4 path can't set
+// a live MTU — that's what tap_set_mtu's rebind is for. store=active
+// keeps it runtime-only.
+static void netsh_mtu(DWORD ifidx, u32 mtu)
+{
+    char cmd[96], *q = cmd;
+    const char *pre = "set interface ";
+    while (*pre) *q++ = *pre++;
+    {
+        char d[12]; i32 n = 0;
+        for (DWORD i = ifidx ? ifidx : 1; i || !n; i /= 10)
+            d[n++] = (char)('0' + i % 10);
+        while (n) *q++ = d[--n];
+    }
+    const char *mid = " mtu=";
+    while (*mid) *q++ = *mid++;
+    {
+        char d[8]; i32 n = 0;
+        for (u32 i = mtu; i || !n; i /= 10) d[n++] = (char)('0' + i % 10);
+        while (n) *q++ = d[--n];
+    }
+    const char *suf = " store=active";
+    while (*suf) *q++ = *suf++;
+    *q = 0;
+    netsh_ctx("ipv4", cmd);
+    netsh6(cmd);
 }
 
 // assign/remove the conf's v6 address on the adapter by friendly name;
@@ -1829,6 +1951,7 @@ static DWORD WINAPI route_thread(void *)
         // to wait for the fake DHCP lease to land
         u32 idx = G.wt_sess ? G.if_index : adapter_ready(G.guid);
         if (!idx) continue;
+        if (!G.if_index) netsh_mtu(idx, G.conf->mtu);   // covers XP's v6
         G.if_index = idx;
         i32 allok = 1;
         if (G.conf->plen6 && !G.v6ready) {
@@ -2006,6 +2129,7 @@ static i32 cmd_run(Conf *c)
         G.if_index = ifidx;
         if (local && !wintun_set_addr(luid, ifidx, local, mask))
             tlog("CreateUnicastIpAddressEntry failed\n");
+        netsh_mtu(ifidx, c->mtu);
         remote = 0;                     // on-link: v1 route API wants a
                                         // zero nexthop (own address gets
                                         // ERROR_BAD_ARGUMENTS on Vista+)
@@ -2016,11 +2140,13 @@ static i32 cmd_run(Conf *c)
         // CONFIG_TUN + DHCP_MASQ + adapter_ready all key on a v4 address;
         // a v6-only conf can't drive the TAP path (wintun can)
         if (!local) die("TAP path needs an IPv4 Address\n");
+        tap_set_mtu(guid, c->mtu);
         tap = tap_open(guid);
         if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
-        u32 media = 1;
-        if (!tap_ioctl(tap, TAP_IOCTL_SET_MEDIA_STATUS, &media, 4, 0, 0))
-            die("SET_MEDIA_STATUS failed\n");
+        // force a fresh DHCP discover below: an old lease would persist
+        // through a mere handle close, and the option set wouldn't apply
+        u32 media0 = 0;
+        tap_ioctl(tap, TAP_IOCTL_SET_MEDIA_STATUS, &media0, 4, 0, 0);
         u8 ver[64] = {};
         tap_ioctl(tap, TAP_IOCTL_GET_VERSION, 0, 0, ver, sizeof(ver));
         // TUN subnet mode: {local, network, netmask} — all in network order
@@ -2034,6 +2160,15 @@ static i32 cmd_run(Conf *c)
         u32 dm[4] = {htonl(local), htonl(mask), htonl(remote), htonl(31536000)};
         if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_MASQ, dm, sizeof(dm), 0, 0))
             tlog("DHCP_MASQ failed, adapter may not get an address\n");
+
+        // DHCP option 26 (interface MTU) in the masq lease — must precede
+        // SET_MEDIA_STATUS so the very first discover carries it
+        u8 dopt[] = {26, 2, (u8)(c->mtu >> 8), (u8)c->mtu, 0xff};
+        tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_SET_OPT, dopt, sizeof(dopt), 0, 0);
+
+        u32 media = 1;
+        if (!tap_ioctl(tap, TAP_IOCTL_SET_MEDIA_STATUS, &media, 4, 0, 0))
+            die("SET_MEDIA_STATUS failed\n");
     }
 
     G.guid = guid;
