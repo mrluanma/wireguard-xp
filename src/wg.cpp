@@ -2207,10 +2207,19 @@ static i32 cmd_show(Arena *a, s8 name)
         while (j < cur.len && cur.data[j] != '\n') j++;
         s8 line = {cur.data, j};
         cur = s8{cur.data + j + 1, cur.len - j - 1};
-        if (line == "private_key=" || starts_with(line, "private_key=")) continue;
+        if (starts_with(line, "private_key=")) continue;
         if (starts_with(line, "public_key=")) print(out, "peer: ");
-        if (starts_with(line, "transfer_rx=")) print(out, "transfer: ");
-        if (starts_with(line, "transfer_tx=")) continue;
+        if (starts_with(line, "transfer_rx=")) {
+            print(out, "transfer: ");
+            print(out, s8{line.data + 12, line.len - 12});
+            print(out, " B received, ");
+            continue;
+        }
+        if (starts_with(line, "transfer_tx=")) {
+            print(out, s8{line.data + 12, line.len - 12});
+            print(out, " B sent\n");
+            continue;
+        }
         print(out, line);
         print(out, "\n");
     }
