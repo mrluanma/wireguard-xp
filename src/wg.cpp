@@ -1450,8 +1450,10 @@ static s8 uapi_call(Arena *a, s8 name, const char *cmd)
     }
     if (h == INVALID_HANDLE_VALUE) return s8{};
     DWORD w;
+    // no FlushFileBuffers: it waits for the server to read, which is the
+    // exact op that wedges forever on an unserviced instance. The write
+    // itself lands in the pipe buffer; the peek loop below is bounded.
     WriteFile(h, cmd, (DWORD)strlen(cmd), &w, 0);
-    FlushFileBuffers(h);
     u8  *rbuf = alloc<u8>(a, 1 << 16);
     DWORD got = 0;
     // bounded reply wait: a wedged tunnel must not hang show/down callers
