@@ -1706,10 +1706,13 @@ static void escape6_row(u8 *r, const u8 *addr, u32 ifidx, const u8 *gw)
 // wg down/up refreshes it
 static DWORD WINAPI route_thread(void *)
 {
-    find_escape();
-    if (G.wt_sess) find_escape6();
     for (i32 tries = 0; tries <= 240; tries++) {
         if (WaitForSingleObject(G.quit, 250) == WAIT_OBJECT_0) return 0;
+        // retry inside the loop: the default route may land with DHCP
+        // after we start (both calls early-out once their gateway is
+        // known, so the repeat cost is a table dump)
+        find_escape();
+        if (G.wt_sess) find_escape6();
         // wintun adapters carry their address from boot; the TAP path has
         // to wait for the fake DHCP lease to land
         u32 idx = G.wt_sess ? G.if_index : adapter_ready(G.guid);
