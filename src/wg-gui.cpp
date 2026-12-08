@@ -697,23 +697,32 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         SetTimer(w, ID_TIMER, 3000, 0);
         return 0;
     }
-    case WM_COMMAND:
+    case WM_COMMAND: {
+        // selected_name() allocs scratch before the callee's own
+        // save/restore can reclaim it — hand it back here. The WM_TIMER
+        // path leaks ~30 bytes per 3s tick otherwise (4MB arena, OOM
+        // spins forever).
+        u8 *save = scratch->beg;
         switch (LOWORD(wp)) {
         case ID_LIST:
             if (HIWORD(wp) == LBN_SELCHANGE) show_status(selected_name());
             else if (HIWORD(wp) == LBN_DBLCLK) open_conf(selected_name());
-            return 0;
-        case ID_UP:      activate(selected_name());   return 0;
-        case ID_DOWN:    deactivate(selected_name()); return 0;
-        case ID_REFRESH: scan_confs();                return 0;
-        case ID_NEW:     new_conf();                  return 0;
-        case ID_EDIT:    edit_conf(selected_name());  return 0;
+            break;
+        case ID_UP:      activate(selected_name());   break;
+        case ID_DOWN:    deactivate(selected_name()); break;
+        case ID_REFRESH: scan_confs();                break;
+        case ID_NEW:     new_conf();                  break;
+        case ID_EDIT:    edit_conf(selected_name());  break;
         }
+        scratch->beg = save;
         return 0;
+    }
     case WM_TIMER:
         if (wp == ID_TIMER) {
+            u8 *save = scratch->beg;
             s8 name = selected_name();
             if (name.data) show_status(name);
+            scratch->beg = save;
         }
         return 0;
     case WM_DESTROY:
