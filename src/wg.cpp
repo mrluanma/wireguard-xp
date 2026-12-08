@@ -139,6 +139,8 @@ static b32 parse_ipv4(s8 s, u32 *ip, u32 *mask)
             i = j;
         }
     }
+    // part 3 can leave data unconsumed: "1.2.3.4.5" parsed as 1.2.3.4
+    if (i != s.len) return false;
     *ip = v;
     return true;
 }
