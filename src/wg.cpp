@@ -69,6 +69,7 @@ static void rand32(u8 *o)
 }
 
 static s8  b64key(Arena *a, const u8 *key) { return b64encode(a, key, 32); }
+static s8  b64key(u8 *buf44, const u8 *key) { return b64encode(buf44, key, 32); }
 
 static b32 unb64key(s8 s, u8 *o)
 {
@@ -740,6 +741,27 @@ static Peer *peer_for_dst6(const u8 *dst)   // v6 longest-prefix, net-order dst
     return best;
 }
 
+// decrypted packet from peer p: its true IP length (padding stripped), or
+// 0 when it is malformed or its source is not one of p's allowed IPs
+// (cryptokey routing: a peer may only speak for addresses routed to it)
+static u32 inner_len(Peer *p, const u8 *d, u32 n)
+{
+    if (n < 20) return 0;
+    u32 len;
+    if (d[0] >> 4 == 4) {
+        len = (u32)d[2] << 8 | d[3];
+        u32 src;
+        memcpy(&src, d + 12, 4);
+        if (len < 20 || peer_for_dst(ntohl(src)) != p) return 0;
+    } else if (d[0] >> 4 == 6 && n >= 40) {
+        len = 40 + ((u32)d[4] << 8 | d[5]);
+        if (peer_for_dst6(d + 8) != p) return 0;
+    } else {
+        return 0;
+    }
+    return len <= n ? len : 0;
+}
+
 // cycle counters per pipeline stage (rdtsc; dumped via uapi "get=1")
 static u64 prof_cycles[16], prof_count[16];
 static u64 rdtsc()
@@ -770,16 +792,18 @@ static void pend_put(PendQ *q, const sockaddr_storage *to, const u8 *d,
                      u32 n, u8 tap);
 static void pend_flush(PendQ *q);
 
-static CRITICAL_SECTION qlock;   // serializes udpq producers (G.lock not held)
+// serialize each ring's producers (G.lock not held); one lock per ring so
+// a stalled TAP writer does not also hold up UDP sends, and vice versa
+static CRITICAL_SECTION uqlock, tqlock;
 
 static void udpq_push(const sockaddr_storage *to, const u8 *d, u32 n)
 {
-    EnterCriticalSection(&qlock);
+    EnterCriticalSection(&uqlock);
     u32 t = uq.tail;
     while (t - uq.head >= UQ) {
         if (WaitForSingleObject(uq.room, 250) == WAIT_TIMEOUT) {
             prof_count[13]++;               // writer stalled: drop
-            LeaveCriticalSection(&qlock);
+            LeaveCriticalSection(&uqlock);
             return;
         }
     }
@@ -788,7 +812,7 @@ static void udpq_push(const sockaddr_storage *to, const u8 *d, u32 n)
     uq.len[t % UQ] = n;
     uq.tail = t + 1;
     if (t - uq.head == 0) SetEvent(uq.have);
-    LeaveCriticalSection(&qlock);
+    LeaveCriticalSection(&uqlock);
 }
 
 static DWORD WINAPI udpw_thread(void *)
@@ -810,8 +834,12 @@ static DWORD WINAPI udpw_thread(void *)
                     ep_len(&uq.dst[i]));
         prof_cycles[10] += rdtsc() - t0;
         prof_count[10]++;
-        if (uq.tail - h >= UQ) SetEvent(uq.room);   // queue was full
+        // free the slot before waking the producer: signaled first, it
+        // can re-check, still see a full ring, and sleep through its
+        // 250ms timeout with nobody left to signal it again
+        b32 full = uq.tail - h >= UQ;
         uq.head = h + 1;
+        if (full) SetEvent(uq.room);
     }
     return 0;
 }
@@ -862,15 +890,15 @@ static struct {
 } tq;
 
 // producers: udp_thread (decrypted packets) and the tap reader (ND
-// advertisements) — serialized on qlock like udpq_push
+// advertisements) — serialized on tqlock like udpq_push
 static void tapq_push(const u8 *d, u32 n)
 {
-    EnterCriticalSection(&qlock);
+    EnterCriticalSection(&tqlock);
     u32 t = tq.tail;
     while (t - tq.head >= TQ) {
         if (WaitForSingleObject(tq.room, 250) == WAIT_TIMEOUT) {
             prof_count[12]++;               // writer stalled: drop
-            LeaveCriticalSection(&qlock);
+            LeaveCriticalSection(&tqlock);
             return;
         }
     }
@@ -878,7 +906,7 @@ static void tapq_push(const u8 *d, u32 n)
     tq.len[t % TQ] = n;
     tq.tail = t + 1;
     if (t - tq.head == 0) SetEvent(tq.have);
-    LeaveCriticalSection(&qlock);
+    LeaveCriticalSection(&tqlock);
 }
 
 static void pend_put(PendQ *q, const sockaddr_storage *to, const u8 *d,
@@ -926,8 +954,9 @@ static DWORD WINAPI tapw_thread(void *)
             GetOverlappedResult(G.tap, &ov, &w, TRUE);
         prof_cycles[11] += rdtsc() - t0;
         prof_count[11]++;
-        if (tq.tail - h >= TQ) SetEvent(tq.room);   // queue was full
+        b32 full = tq.tail - h >= TQ;               // see udpw_thread
         tq.head = h + 1;
+        if (full) SetEvent(tq.room);
     }
     return 0;
 }
@@ -1035,7 +1064,12 @@ static void udp_connect(Peer *p)
 static DWORD WINAPI udp_loop(void *arg)
 {
     SOCKET udp = (SOCKET)(uptr)arg;
-    static PendQ pend;
+    // one queue per loop (v4 and v6 run this concurrently, and the flush
+    // happens outside G.lock); heap, not stack: 17KB frame, no probes
+    PendQ *pendp = (PendQ *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                      sizeof(PendQ));
+    if (!pendp) return 0;
+    PendQ &pend = *pendp;
     u8 buf[2048];
     sockaddr_storage from;
     for (;;) {
@@ -1083,7 +1117,9 @@ static DWORD WINAPI udp_loop(void *arg)
                     if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len, &pend);
                     else if (o.kind == 2) {
                         // decrypted IP packet (zero-padded): hand to tap writer
-                        pend_put(&pend, 0, o.data, (u32)o.data_len, 1);
+                        u32 len = inner_len(p, o.data, (u32)o.data_len);
+                        if (len) pend_put(&pend, 0, o.data, len, 1);
+                        else prof_count[15]++;      // spoofed/malformed: drop
                     }
                 }
                 if (o.data) wgt_buf_free(o.data, o.data_len);
@@ -1188,19 +1224,19 @@ static DWORD WINAPI timer_thread(void *)
 static void uapi_dump(bufout *b)
 {
     EnterCriticalSection(&G.lock);
-    u8 pub[32];
+    u8 pub[32], kb[44];   // not perm: this runs on every GUI poll
     wgt_iface_public(G.iface, pub);
     print(b, "private_key=");
-    print(b, b64key(perm, G.conf->priv));
+    print(b, b64key(kb, G.conf->priv));
     print(b, "\npublic_key=");
-    print(b, b64key(perm, pub));
+    print(b, b64key(kb, pub));
     print(b, "\nlisten_port=");
     print(b, (i64)G.conf->listen);
     print(b, "\n");
     for (i32 i = 0; i < G.npeers; i++) {
         Peer *p = G.peers + i;
         print(b, "public_key=");
-        print(b, b64key(perm, p->pub));
+        print(b, b64key(kb, p->pub));
         print(b, "\nendpoint=");
         if (p->ep_set && p->ep.ss_family == AF_INET6) {
             sockaddr_in6 *e6 = (sockaddr_in6 *)&p->ep;
@@ -1236,7 +1272,7 @@ static void uapi_dump(bufout *b)
     print(b, "tsc_per_ms=");
     print(b, (i64)G.tsc_per_ms);
     print(b, "\n");
-    for (i32 i = 0; i < 15; i++) {
+    for (i32 i = 0; i < 16; i++) {
         print(b, "prof_");
         print(b, (i64)i);
         print(b, "=");
@@ -1792,7 +1828,8 @@ static i32 cmd_run(Conf *c)
 
     memset(&G, 0, sizeof(G));
     InitializeCriticalSection(&G.lock);
-    InitializeCriticalSection(&qlock);
+    InitializeCriticalSection(&uqlock);
+    InitializeCriticalSection(&tqlock);
     G.quit = CreateEventW(0, TRUE, FALSE, 0);
     G.conf = c;
 

@@ -438,6 +438,8 @@ pub unsafe extern "C" fn wgt_reject(iface: *mut Iface, token: u64) {
 /// Route a parked message to its tunnel.
 /// out.kind: 0 ok/nothing, 1 datagram to send back, 2 decrypted packet
 /// (zero-padded to a multiple of 16; caller strips padding).
+/// Returns 0 only if the tunnel authenticated the message; any error means
+/// the datagram proves nothing about its sender.
 #[no_mangle]
 pub unsafe extern "C" fn wgt_accept(
     iface: *mut Iface,
@@ -477,13 +479,17 @@ pub unsafe extern "C" fn wgt_accept(
                 .finish()
                 .decrypt([(p.raw.as_slice(), alloc::vec![0u8; p.raw.len()])]);
             let batch = t.commit_decapsulate(decrypted, now)?;
-            let mut packet = None;
+            // A message that failed to decrypt or was a replay fails on its
+            // own inside the batch. Surface that: the host treats success
+            // as proof the datagram came from the peer (endpoint roaming).
+            let mut result = Err(sanstun::Error::InvalidPacket);
             for committed in batch {
-                if let Ok(Committed::Data { buffer, len }) = committed {
-                    packet = Some(buffer[..len].to_vec());
-                }
+                result = committed.map(|c| match c {
+                    Committed::Data { buffer, len } => Some(buffer[..len].to_vec()),
+                    Committed::Keepalive => None,
+                });
             }
-            Ok(packet)
+            result
         })(),
     };
     match r {

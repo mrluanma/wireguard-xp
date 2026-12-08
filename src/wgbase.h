@@ -389,9 +389,9 @@ static i64 mono_ms() { return (i64)GetTickCount(); }
 
 static const u8 b64tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-static s8 b64encode(Arena *a, const u8 *in, size n)
+// out must hold (n + 2) / 3 * 4 bytes
+static s8 b64encode(u8 *out, const u8 *in, size n)
 {
-    u8  *out = alloc<u8>(a, (n + 2) / 3 * 4);
     size o = 0;
     for (size i = 0; i < n; i += 3) {
         u32 v = in[i] << 16 | (i + 1 < n ? in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
@@ -401,6 +401,11 @@ static s8 b64encode(Arena *a, const u8 *in, size n)
         out[o++] = (u8)(i + 2 < n ? b64tab[v & 63] : '=');
     }
     return s8{out, (size)o};
+}
+
+static s8 b64encode(Arena *a, const u8 *in, size n)
+{
+    return b64encode(alloc<u8>(a, (n + 2) / 3 * 4), in, n);
 }
 
 static b32 b64decode(s8 s, u8 *out, size cap, size *n)
