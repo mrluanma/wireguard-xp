@@ -331,18 +331,25 @@ static LRESULT CALLBACK edproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                         116, 396, 100, 26, w, (HMENU)ID_EDCAN, 0, 0);
         for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)f, 1);
-        ed_load(ed_text);
+        {
+            u8 *save = scratch->beg;
+            ed_load(ed_text);
+            scratch->beg = save;
+        }
         return 0;
     }
-    case WM_COMMAND:
+    case WM_COMMAND: {
+        // handlers allocate scratch freely but must hand it back:
+        // leak a 64KB bufout per Save and the 4MB arena's OOM policy
+        // (an infinite loop) hangs the GUI after enough edits
+        u8 *save = scratch->beg;
         switch (LOWORD(wp)) {
         case ID_EDGEN: {
             s8 cmd = concat(scratch, s8{"\""}, confdir);
             cmd = concat(scratch, cmd, s8{"\\wg.exe\" genkey"});
             s8 key = trim(run_capture(scratch, towide(scratch, cmd)));
             if (key.len) ed_set(edf[0], key);
-            return 0;
-        }
+        } break;
         case ID_EDSAVE: {
             bufout b = {alloc<u8>(scratch, 1 << 16), 0, 1 << 16, 0};
             print(&b, "[Interface]\r\n");
@@ -367,11 +374,12 @@ static LRESULT CALLBACK edproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                 CloseHandle(f);
             }
             DestroyWindow(w);
-            return 0;
+        } break;
+        case ID_EDCAN: DestroyWindow(w); break;
         }
-        case ID_EDCAN: DestroyWindow(w); return 0;
-        }
+        scratch->beg = save;
         return 0;
+    }
     case WM_CLOSE:
         DestroyWindow(w);
         return 0;
@@ -392,7 +400,9 @@ static void edit_conf(s8 name)
     path = concat(scratch, path, name);
     path = concat(scratch, path, s8{".conf"});
     lstrcpynW(ed_wpath, towide(scratch, path), MAX_PATH);
-    ed_text = copy(scratch, slurp(scratch, ed_wpath));
+    // perm, not scratch: beg is restored on return, and ed_load would
+    // allocate over the text it is still parsing
+    ed_text = copy(perm, slurp(scratch, ed_wpath));
 
     s8 title = concat(scratch, name, s8{".conf - WireGuard XP"});
     WNDCLASSW wc = {};
