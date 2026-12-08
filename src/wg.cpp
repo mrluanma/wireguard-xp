@@ -2183,6 +2183,11 @@ static i32 cmd_run(Conf *c)
     HANDLE t7 = CreateThread(0, 0, route_thread, 0, 0, 0);
     HANDLE t8 = G.udp6 != INVALID_SOCKET
               ? CreateThread(0, 0, udp_loop, (void *)(uptr)G.udp6, 0, 0) : 0;
+    // every one of these is essential: a silently missing reader or
+    // timer degrades the tunnel in ways that look like network failure
+    if (!t1 || !t2 || !t3 || !t4 || !t5 || !t6 || !t7
+        || (G.udp6 != INVALID_SOCKET && !t8))
+        die("CreateThread failed\n");
     WaitForSingleObject(G.quit, INFINITE);
     // route_thread self-exits on quit but may be mid-iteration; let it
     // finish before the route removal below or it can reinstall what
