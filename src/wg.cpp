@@ -933,6 +933,9 @@ static CRITICAL_SECTION uqlock, tqlock;
 
 static void udpq_push(const sockaddr_storage *to, const u8 *d, u32 n)
 {
+    // slots are 1600; pend_put admits up to 2048 — bound here too or a
+    // future caller overflows the ring silently
+    if (n > sizeof(uq.data[0])) { prof_count[14]++; return; }
     EnterCriticalSection(&uqlock);
     u32 t = uq.tail;
     while (t - uq.head >= UQ) {
