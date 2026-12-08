@@ -2162,6 +2162,11 @@ static i32 cmd_run(Conf *c)
     HANDLE t8 = G.udp6 != INVALID_SOCKET
               ? CreateThread(0, 0, udp_loop, (void *)(uptr)G.udp6, 0, 0) : 0;
     WaitForSingleObject(G.quit, INFINITE);
+    // route_thread self-exits on quit but may be mid-iteration; let it
+    // finish before the route removal below or it can reinstall what
+    // we just deleted (netsh retries make an iteration potentially slow)
+    if (t7 && WaitForSingleObject(t7, 3000) == WAIT_TIMEOUT)
+        TerminateThread(t7, 0);
     if (t1) TerminateThread(t1, 0);
     if (t2) TerminateThread(t2, 0);
     if (t3) TerminateThread(t3, 0);
