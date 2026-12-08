@@ -716,9 +716,6 @@ struct Tun {
     u64        wt_luid = 0;
     SOCKET     udp;
     SOCKET     udp6;              // AF_INET6 transport (v6 endpoints)
-    u8         udp_conn;          // conn_sock connected to conn_ep
-    SOCKET     conn_sock;
-    sockaddr_storage conn_ep;
     u32        tun_remote;        // remote end of the p2p link
     u32        if_index;
     u32        esc_gw, esc_if;    // pre-tunnel default route (endpoint escape)
@@ -937,11 +934,9 @@ static DWORD WINAPI udpw_thread(void *)
         }
         u32 i = h % UQ;
         u64 t0 = rdtsc();
-        if (G.udp_conn) send(G.conn_sock, (const char *)uq.data[i],
-                             uq.len[i], 0);
-        else sendto(ep_sock(&uq.dst[i]), (const char *)uq.data[i],
-                    uq.len[i], 0, (sockaddr *)&uq.dst[i],
-                    ep_len(&uq.dst[i]));
+        sendto(ep_sock(&uq.dst[i]), (const char *)uq.data[i],
+               uq.len[i], 0, (sockaddr *)&uq.dst[i],
+               ep_len(&uq.dst[i]));
         prof_cycles[10] += rdtsc() - t0;
         prof_count[10]++;
         // free the slot before waking the producer: signaled first, it
@@ -1155,23 +1150,6 @@ static void ingest_ip(const u8 *buf, u32 n, PendQ *pend)
     pend_flush(pend);
 }
 
-// connect() on the UDP socket caches the route so sends skip per-datagram
-// destination lookup; only valid with a single peer (inbound gets filtered
-// to the connected endpoint)
-static void udp_connect(Peer *p)
-{
-    if (G.npeers != 1 || !p->ep_set) return;
-    SOCKET s = ep_sock(&p->ep);
-    if (s == INVALID_SOCKET) return;
-    if (!G.udp_conn || !ep_same(&G.conn_ep, &p->ep)) {
-        if (!connect(s, (sockaddr *)&p->ep, ep_len(&p->ep))) {
-            G.conn_ep = p->ep;
-            G.conn_sock = s;
-            G.udp_conn = 1;
-        }
-    }
-}
-
 // UDP reader: datagram -> sanstun -> action (arg = SOCKET, one loop per
 // family — v6 endpoints get their own AF_INET6 socket + loop)
 static DWORD WINAPI udp_loop(void *arg)
@@ -1224,7 +1202,6 @@ static DWORD WINAPI udp_loop(void *arg)
                     if (!ep_same(&p->ep, &from)) {
                         p->ep = from;
                         p->ep_set = true;
-                        udp_connect(p);
                     }
                     p->rx += n;
                     if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len, &pend);
@@ -2306,7 +2283,6 @@ static i32 cmd_run(Conf *c)
         for (i32 i = 0; i < G.npeers; i++) {
             Peer *p = G.peers + i;
             if (!p->ep_set) continue;
-            udp_connect(p);
             WgtOut o = {};
             wgt_initiate(G.iface, (u32)p->tid, now_ms(), &o);
             if (o.kind == 1) udp_send(p, &p->ep, o.data, o.data_len, &pend);
