@@ -675,7 +675,13 @@ static DWORD WINAPI op_thread(void *arg)
 static void kick_op(i32 op, s8 name)
 {
     Op *o = (Op *)HeapAlloc(GetProcessHeap(), 0, sizeof(Op));
-    if (!o) return;
+    if (!o) {
+        // same cleanup as the thread-failure path: an unreset
+        // status_busy stops all future polls
+        if (op == OP_STATUS) InterlockedExchange(&status_busy, 0);
+        else set_status(s8{"worker alloc failed"});
+        return;
+    }
     o->op = op;
     o->failed = 0;
     o->text = s8{};
@@ -692,12 +698,12 @@ static void kick_op(i32 op, s8 name)
 
 static void activate(s8 name)
 {
-    kick_op(OP_UP, name);
+    if (name.data) kick_op(OP_UP, name);
 }
 
 static void deactivate(s8 name)
 {
-    kick_op(OP_DOWN, name);
+    if (name.data) kick_op(OP_DOWN, name);
 }
 
 // a wedged pipe can hold uapi_call for ~70s; don't let the 3s timer
