@@ -431,10 +431,13 @@ static void edit_conf(s8 name)
     wc.hCursor = LoadCursorW(0, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
     EnableWindow(mainw, FALSE);
-    CreateWindowExW(0, L"wg-confed", towide(scratch, title),
-                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                    CW_USEDEFAULT, CW_USEDEFAULT, 500, 460,
-                    mainw, 0, wc.hInstance, 0);
+    HWND ed = CreateWindowExW(0, L"wg-confed", towide(scratch, title),
+                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
+                              | WS_VISIBLE,
+                              CW_USEDEFAULT, CW_USEDEFAULT, 500, 460,
+                              mainw, 0, wc.hInstance, 0);
+    // window creation failed -> never leave mainw disabled
+    if (!ed) EnableWindow(mainw, TRUE);
     scratch->beg = save;
 }
 
