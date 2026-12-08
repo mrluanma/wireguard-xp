@@ -1552,9 +1552,12 @@ static i32 cidr_rows(const Cidr *cd, MIB_IPFORWARDROW *rows, u32 nexthop, u32 if
 static void find_escape()
 {
     if (G.esc_gw) return;
-    DWORD len = sizeof(DWORD) + 512 * sizeof(MIB_IPFORWARDROW);
-    MIB_IPFORWARDTABLE *tab =
-        (MIB_IPFORWARDTABLE *)alloc<MIB_IPFORWARDROW>(perm, 514);
+    // static, not the shared perm arena: this runs on route_thread, and
+    // arenas are not thread-safe (tables are transient anyway)
+    static struct { DWORD num; MIB_IPFORWARDROW t[512]; } fbuf;
+    static struct { DWORD num; MIB_IPADDRROW    t[64];  } abuf;
+    DWORD len = sizeof(fbuf);
+    MIB_IPFORWARDTABLE *tab = (MIB_IPFORWARDTABLE *)&fbuf;
     if (GetIpForwardTable(tab, &len, FALSE)) return;
     DWORD best = ~0u;
     for (DWORD i = 0; i < tab->dwNumEntries; i++) {
@@ -1569,10 +1572,8 @@ static void find_escape()
     if (!G.esc_gw) return;
     // the escape interface's own address: needed to tell on-link
     // endpoints (which must go direct, not via the gateway)
-    DWORD alen = 0;
-    GetIpAddrTable(0, &alen, FALSE);
-    MIB_IPADDRTABLE *atab =
-        (MIB_IPADDRTABLE *)alloc<MIB_IPADDRROW>(perm, alen / sizeof(MIB_IPADDRROW) + 1);
+    DWORD alen = sizeof(abuf);
+    MIB_IPADDRTABLE *atab = (MIB_IPADDRTABLE *)&abuf;
     if (GetIpAddrTable(atab, &alen, FALSE)) return;
     for (DWORD i = 0; i < atab->dwNumEntries; i++) {
         MIB_IPADDRROW *a = atab->table + i;
