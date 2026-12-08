@@ -1168,7 +1168,12 @@ static DWORD WINAPI udp_loop(void *arg)
         u64 t0 = rdtsc();
         i32 n = recvfrom(udp, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &flen);
         prof_cycles[0] += rdtsc() - t0;
-        if (n <= 0) { Sleep(1); continue; }   // no spin on socket errors
+        if (n <= 0) {
+            // shutdown closes the socket: exit instead of spinning
+            if (WaitForSingleObject(G.quit, 0) == WAIT_OBJECT_0) break;
+            Sleep(1);
+            continue;                       // no spin on socket errors
+        }
         prof_count[0]++;
         t0 = rdtsc();
         EnterCriticalSection(&G.lock);
@@ -1223,6 +1228,7 @@ static DWORD WINAPI udp_loop(void *arg)
         LeaveCriticalSection(&G.lock);
         pend_flush(&pend);
     }
+    HeapFree(GetProcessHeap(), 0, pendp);
     return 0;
 }
 
@@ -1246,10 +1252,14 @@ static DWORD WINAPI tap_thread(void *)
             return 0;
         }
     }
+    HANDLE ws[NRD + 1];
+    memcpy(ws, evs, sizeof(evs));
+    ws[NRD] = G.quit;
     for (;;) {
         u64 t0 = rdtsc();
-        DWORD k = WaitForMultipleObjects(NRD, evs, FALSE, INFINITE);
+        DWORD k = WaitForMultipleObjects(NRD + 1, ws, FALSE, INFINITE);
         prof_cycles[5] += rdtsc() - t0;
+        if (k == WAIT_OBJECT_0 + NRD) return 0;   // quit
         if (k < WAIT_OBJECT_0 || k >= WAIT_OBJECT_0 + NRD) return 0;
         k -= WAIT_OBJECT_0;
         DWORD n = 0;
@@ -1440,14 +1450,20 @@ static DWORD WINAPI pipe_conn(void *arg)
     return 0;
 }
 
+// \\.\pipe\wgxp-<name> — used by the server, the client, and shutdown
+static void pipe_name(s8 name, wchar_t *wname)
+{
+    lstrcpyW(wname, L"\\\\.\\pipe\\wgxp-");
+    i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)name.data, (i32)name.len,
+                                 wname + 14, 110);
+    wname[14 + nl] = 0;
+}
+
 static DWORD WINAPI pipe_thread(void *)
 {
     // own buffer for the name — no arena use here (shared perm is not thread-safe)
     wchar_t wname[128];
-    lstrcpyW(wname, L"\\\\.\\pipe\\wgxp-");
-    i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)G.conf->name.data,
-                                 (i32)G.conf->name.len, wname + 14, 110);
-    wname[14 + nl] = 0;
+    pipe_name(G.conf->name, wname);
     // the UAPI dump carries the interface private key: restrict the
     // pipe to SYSTEM + Administrators — the default DACL would let
     // any local user read it
@@ -1511,10 +1527,7 @@ static DWORD WINAPI pipe_thread(void *)
 static s8 uapi_call(Arena *a, s8 name, const char *cmd)
 {
     wchar_t wname[128];
-    lstrcpyW(wname, L"\\\\.\\pipe\\wgxp-");
-    i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)name.data, (i32)name.len,
-                                 wname + 14, 110);
-    wname[14 + nl] = 0;
+    pipe_name(name, wname);
     HANDLE h = INVALID_HANDLE_VALUE;
     for (i32 i = 0; i < 30 && h == INVALID_HANDLE_VALUE; i++) {
         h = CreateFileW(wname, GENERIC_READ | GENERIC_WRITE, 0, 0,
@@ -2314,18 +2327,28 @@ static i32 cmd_run(Conf *c)
         || (G.udp6 != INVALID_SOCKET && !t8))
         die("CreateThread failed\n");
     WaitForSingleObject(G.quit, INFINITE);
-    // route_thread self-exits on quit but may be mid-iteration; let it
-    // finish before the route removal below or it can reinstall what
-    // we just deleted (netsh retries make an iteration potentially slow)
-    if (t7 && WaitForSingleObject(t7, 3000) == WAIT_TIMEOUT)
-        TerminateThread(t7, 0);
-    if (t1) TerminateThread(t1, 0);
-    if (t2) TerminateThread(t2, 0);
-    if (t3) TerminateThread(t3, 0);
-    if (t4) TerminateThread(t4, 0);
-    if (t5) TerminateThread(t5, 0);
-    if (t6) TerminateThread(t6, 0);
-    if (t8) TerminateThread(t8, 0);
+    // wake anything blocked: closing the sockets fails recvfrom, and a
+    // dummy connect unblocks pipe_thread's ConnectNamedPipe (its loop
+    // head re-checks quit). Join before route cleanup: TerminateThread
+    // can catch a thread mid-HeapAlloc and the netsh CreateProcess
+    // below then deadlocks on the orphaned heap lock.
+    closesocket(G.udp);
+    G.udp = INVALID_SOCKET;
+    if (G.udp6 != INVALID_SOCKET) { closesocket(G.udp6); G.udp6 = INVALID_SOCKET; }
+    {
+        wchar_t wname[128];
+        pipe_name(c->name, wname);
+        HANDLE hc = CreateFileW(wname, GENERIC_READ | GENERIC_WRITE, 0, 0,
+                                OPEN_EXISTING, 0, 0);
+        if (hc != INVALID_HANDLE_VALUE) CloseHandle(hc);
+    }
+    HANDLE ts[8] = {t1, t2, t3, t4, t5, t6, t7, t8};
+    i32 nts = 0;
+    for (i32 i = 0; i < 8; i++) if (ts[i]) ts[nts++] = ts[i];
+    if (nts) WaitForMultipleObjects(nts, ts, TRUE, 3000);
+    for (i32 i = 0; i < nts; i++)
+        if (WaitForSingleObject(ts[i], 0) == WAIT_TIMEOUT)
+            TerminateThread(ts[i], 0);
     // remove routes
     if (G.if_index) {
         for (i32 i = 0; i < c->npeers; i++) {
