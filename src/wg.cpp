@@ -1091,7 +1091,7 @@ static DWORD WINAPI udp_loop(void *arg)
         u64 t0 = rdtsc();
         i32 n = recvfrom(udp, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &flen);
         prof_cycles[0] += rdtsc() - t0;
-        if (n <= 0) continue;
+        if (n <= 0) { Sleep(1); continue; }   // no spin on socket errors
         prof_count[0]++;
         t0 = rdtsc();
         EnterCriticalSection(&G.lock);
