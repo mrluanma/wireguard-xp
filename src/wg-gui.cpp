@@ -141,8 +141,13 @@ static void scan_confs(void)
         wchar_t wb[128];
         // LB_GETTEXT is unbounded: a >127-char filename would smash wb
         if (SendMessageW(listw, LB_GETTEXTLEN, cur, 0) < countof(wb)
-            && SendMessageW(listw, LB_GETTEXT, cur, (LPARAM)wb) != LB_ERR)
+            && SendMessageW(listw, LB_GETTEXT, cur, (LPARAM)wb) != LB_ERR) {
             sel = copy(scratch, fromwide(scratch, wb, lstrlenW(wb)));
+            // the label may carry the "  [up]" suffix; compare on stem
+            if (sel.len > 6
+                && !memcmp(sel.data + sel.len - 6, "  [up]", 6))
+                sel.len -= 6;
+        }
     }
 
     SendMessageW(listw, LB_RESETCONTENT, 0, 0);
