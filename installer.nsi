@@ -14,10 +14,13 @@ XPStyle on
 
 Function .onInit
     SetShellVarContext all
+    ; running copies lock their files for overwrite/delete
+    ExecWait 'taskkill /F /IM wg.exe /IM wg-gui.exe'
 FunctionEnd
 
 Function un.onInit
     SetShellVarContext all
+    ExecWait 'taskkill /F /IM wg.exe /IM wg-gui.exe'
 FunctionEnd
 
 !define MUI_ICON   "src\wg.ico"
