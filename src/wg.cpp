@@ -1542,7 +1542,9 @@ static DWORD WINAPI pipe_thread(void *)
                       ? "a tunnel with this name is already running\n"
                       : "CreateNamedPipe failed\n";
         tlog(s8{(u8 *)m, (size)strlen(m)});
-        if (GetLastError() == ERROR_ACCESS_DENIED) SetEvent(G.quit);
+        // any failure leaves the tunnel without its control pipe —
+        // an uncontrollable tunnel shouldn't keep running
+        SetEvent(G.quit);
         return 0;
     }
     for (;;) {
