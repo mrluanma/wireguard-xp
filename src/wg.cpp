@@ -1481,12 +1481,16 @@ static DWORD WINAPI pipe_conn(void *arg)
         return 0;
     }
     bufout b = {reply, 0, 8192, h};
-    if (!memcmp(cmd, "get=1", 5)) {
+    // clients send "verb\n\n": strip the newlines, then exact-match —
+    // a 5-byte prefix test would treat "down=10" or "get=1extra" as valid
+    DWORD v = n;
+    while (v && cmd[v - 1] == '\n') v--;
+    if (v == 5 && !memcmp(cmd, "get=1", 5)) {
         uapi_dump(&b);
-    } else if (!memcmp(cmd, "down=1", 6)) {
+    } else if (v == 6 && !memcmp(cmd, "down=1", 6)) {
         print(&b, "errno=0\n\n");
         SetEvent(G.quit);
-    } else if (!memcmp(cmd, "log=1", 5)) {
+    } else if (v == 5 && !memcmp(cmd, "log=1", 5)) {
         EnterCriticalSection(&G.lock);
         for (i32 i = 0; i < G.log_len; i++) {
             i32 k = (G.log_head - G.log_len + i + (i32)countof(G.log)) % (i32)countof(G.log);
