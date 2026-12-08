@@ -1419,7 +1419,7 @@ static void uapi_dump(bufout *b)
 static DWORD WINAPI pipe_conn(void *arg)
 {
     HANDLE h = (HANDLE)arg;
-    u8 cmd[256];
+    u8 cmd[256] = {};   // memcmp reads past n on short commands
     DWORD n = 0;
     if (!ReadFile(h, cmd, sizeof(cmd), &n, 0) || !n) {
         CloseHandle(h);
@@ -1539,8 +1539,12 @@ static s8 uapi_call(Arena *a, s8 name, const char *cmd)
     pipe_name(name, wname);
     HANDLE h = INVALID_HANDLE_VALUE;
     for (i32 i = 0; i < 30 && h == INVALID_HANDLE_VALUE; i++) {
+        // SQOS + IDENTIFICATION: the server can't impersonate this
+        // client beyond identify-level if the pipe name was squatted
         h = CreateFileW(wname, GENERIC_READ | GENERIC_WRITE, 0, 0,
-                        OPEN_EXISTING, 0, 0);
+                        OPEN_EXISTING,
+                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                        0);
         if (h == INVALID_HANDLE_VALUE) {
             if (GetLastError() != ERROR_PIPE_BUSY) break;
             WaitNamedPipeW(wname, 2000);
