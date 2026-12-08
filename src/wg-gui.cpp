@@ -436,12 +436,10 @@ static void new_conf(void)
         u8 *nb = alloc<u8>(scratch, 16);
         memcpy(nb, "new", 3);
         size nl = 3;
-        for (i32 d = i; d;) {
-            i32 p = 1, t = d;
-            while (t >= 10) { t /= 10; p *= 10; }
-            nb[nl++] = (u8)('0' + d / p);
-            d %= p;
-        }
+        u8 d[12];
+        i32 nd = 0;
+        for (i32 t = i; t; t /= 10) d[nd++] = (u8)('0' + t % 10);
+        while (nd) nb[nl++] = d[--nd];
         name = s8{nb, nl};
     }
     name = copy(scratch, name);
