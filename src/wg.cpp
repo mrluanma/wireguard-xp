@@ -1685,7 +1685,8 @@ static s8 if_name(Arena *a, s8 guid)
     wchar_t path[160], *w = path;
     for (i32 i = 0; pre[i]; i++) *w++ = pre[i];
     wchar_t *gw = towide(a, guid);
-    for (i32 i = 0; gw[i]; i++) *w++ = gw[i];
+    // guid is registry data; leave room for suf + NUL
+    for (i32 i = 0; gw[i] && w < path + 140; i++) *w++ = gw[i];
     for (i32 i = 0; suf[i]; i++) *w++ = suf[i];
     *w = 0;
     HKEY k;
