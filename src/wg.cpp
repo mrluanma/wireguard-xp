@@ -1169,8 +1169,9 @@ static void nd_advertise(const u8 *ns, u32 n)
 // the tap and wintun readers)
 static void ingest_ip(const u8 *buf, u32 n, PendQ *pend)
 {
+    if (n < 20) return;
     u8 v = buf[0] >> 4;
-    if (n < 20 || (v != 4 && v != 6)) return;
+    if (v != 4 && v != 6) return;
     prof_count[5]++;
     Peer *p;
     if (v == 4) {
