@@ -716,8 +716,10 @@ struct Peer : PeerCfg {
     b32           up = false;     // established once
     u64           rx = 0, tx = 0;
     i64           last_hs = 0;    // unix ms of last established
+    b32           esc_ours = 0;   // we added the v4 escape route
     u32           esc6_if = 0;    // ifindex of installed v6 escape route
     b32           esc6_gwd = 0;   // ... via esc6_gw (vs on-link direct)
+    b32           esc6_ours = 0;  // we added it (vs pre-existing)
 };
 
 struct Tun {
@@ -2024,7 +2026,8 @@ static DWORD WINAPI route_thread(void *)
                 MIB_IPFORWARDROW r;
                 escape_row((sockaddr_in *)&ep, &r);
                 DWORD gle = CreateIpForwardEntry(&r);
-                if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                if (!gle) p->esc_ours = 1;
+                else if (gle != ERROR_OBJECT_ALREADY_EXISTS) {
                     allok = 0;
                     if (tries == 0) tlog_err("escape route failed", gle);
                 }
@@ -2051,6 +2054,7 @@ static DWORD WINAPI route_thread(void *)
                         if (!gle || gle == ERROR_OBJECT_ALREADY_EXISTS) {
                             p->esc6_if = ifx;
                             p->esc6_gwd = gwd;
+                            p->esc6_ours = !gle;
                         } else {
                             allok = 0;
                             if (!tries) tlog_err("v6 escape route failed",
@@ -2372,15 +2376,12 @@ static i32 cmd_run(Conf *c)
     // remove routes
     if (G.if_index) {
         for (i32 i = 0; i < c->npeers; i++) {
-            u32 eph = G.peers[i].ep.ss_family == AF_INET
-                    ? ntohl(((sockaddr_in *)&G.peers[i].ep)->sin_addr.s_addr)
-                    : 0;
-            if (eph && (eph >> 24) != 127 && G.esc_gw) {
+            if (G.peers[i].esc_ours) {
                 MIB_IPFORWARDROW r;
                 escape_row((sockaddr_in *)&G.peers[i].ep, &r);
                 DeleteIpForwardEntry(&r);
             }
-            if (G.peers[i].esc6_if) {
+            if (G.peers[i].esc6_ours) {
                 u8 row[112];
                 escape6_row(row,
                             ((const sockaddr_in6 *)&G.peers[i].ep)
