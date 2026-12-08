@@ -331,16 +331,17 @@ static Conf *parse_conf(Arena *a, s8 path)
                     for (size k = 0; k < t.len; k++)
                         if (t.data[k] == ':') { v6 = true; break; }
                     if (v6) {
-                        if (peer->ncidrs6 < countof(peer->cidrs6)) {
-                            Cidr6 *c6 = peer->cidrs6 + peer->ncidrs6;
-                            i32 p6 = parse_ipv6(t, c6->net);
-                            if (p6 >= 0) {
-                                mask6(c6->net, p6);
-                                c6->plen = (u8)p6;
-                                peer->ncidrs6++;
-                            }
-                        }
-                    } else if (peer->ncidrs < countof(peer->cidrs)) {
+                        if (peer->ncidrs6 >= countof(peer->cidrs6))
+                            die("too many AllowedIPs\n");
+                        Cidr6 *c6 = peer->cidrs6 + peer->ncidrs6;
+                        i32 p6 = parse_ipv6(t, c6->net);
+                        if (p6 < 0) die("bad AllowedIPs\n");
+                        mask6(c6->net, p6);
+                        c6->plen = (u8)p6;
+                        peer->ncidrs6++;
+                    } else {
+                        if (peer->ncidrs >= countof(peer->cidrs))
+                            die("too many AllowedIPs\n");
                         Cidr *cd = peer->cidrs + peer->ncidrs;
                         if (!parse_ipv4(t, &cd->ip, &cd->mask))
                             die("bad AllowedIPs\n");
@@ -353,6 +354,14 @@ static Conf *parse_conf(Arena *a, s8 path)
                     peer->keepalive = (u32)v;
             }
         }
+    }
+    b32 have_priv = 0;
+    for (i32 k = 0; k < 32; k++) have_priv |= c->priv[k];
+    if (!have_priv) die("no PrivateKey\n");
+    for (i32 i = 0; i < c->npeers; i++) {
+        b32 have_pub = 0;
+        for (i32 k = 0; k < 32; k++) have_pub |= c->peers[i].pub[k];
+        if (!have_pub) die("peer without PublicKey\n");
     }
     // name = file stem
     s8 base = path;
@@ -2246,6 +2255,7 @@ static i32 cmd_run(Conf *c)
                     freeaddrinfo(ai);
                 }
             }
+            if (!p->ep_set) die("cannot resolve Endpoint\n");
             // no :port or a bad/out-of-range one used to leave sin_port
             // at 0 (or wrap past 65535) -> handshakes to :0 that can
             // never establish
