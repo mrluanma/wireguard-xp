@@ -2875,6 +2875,8 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
                 if (!SetupDiGetDeviceRegistryPropertyA(all, &d, SPDRP_HARDWAREID,
                                                      0, hw, sizeof(hw), 0))
                     continue;
+                // a >512B multi-sz is truncated mid-string with no NUL
+                hw[510] = hw[511] = 0;
                 for (u8 *p = hw; *p; p += strlen((char *)p) + 1)
                     if (hwid.len == strlen((char *)p) &&
                         !memcmp(hwid.data, p, hwid.len)) {
