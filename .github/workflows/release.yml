@@ -47,8 +47,9 @@ jobs:
       # possible without a second IP stack
       - name: wintun loopback test
         shell: pwsh
+        timeout-minutes: 15
         run: |
-          curl -sLO https://www.wintun.net/builds/wintun-0.14.1.zip
+          curl -sLO --max-time 120 https://www.wintun.net/builds/wintun-0.14.1.zip
           Expand-Archive wintun-0.14.1.zip wintun
           Copy-Item wintun\wintun\bin\x86\wintun.dll .
           # the Installer step bundles driver\wintun.dll into the setup exe
@@ -60,8 +61,11 @@ jobs:
           $pb = ($kb | .\wg.exe pubkey).Trim()
           if (-not $pa -or -not $pb) { throw "keygen failed" }
 
-          "[Interface]`nPrivateKey = $ka`nAddress = 10.90.0.1/30, fd00:90::1/128`nListenPort = 51901`n`n[Peer]`nPublicKey = $pb`nEndpoint = 127.0.0.1:51902`nAllowedIPs = 192.168.64.99/32, fd00:99::/64`n" | Out-File -Encoding ascii za.conf
-          "[Interface]`nPrivateKey = $kb`nAddress = 10.92.0.1/30, fd00:92::1/128`nListenPort = 51902`n`n[Peer]`nPublicKey = $pa`nEndpoint = 127.0.0.1:51901`nAllowedIPs = 192.168.64.98/32, fd00:98::/64`n" | Out-File -Encoding ascii zb.conf
+          # AllowedIPs double as the accepted-source list (cryptokey
+          # routing): they must also cover the peer's own tunnel address,
+          # which is the source of every packet it forwards
+          "[Interface]`nPrivateKey = $ka`nAddress = 10.90.0.1/30, fd00:90::1/128`nListenPort = 12901`n`n[Peer]`nPublicKey = $pb`nEndpoint = 127.0.0.1:12902`nAllowedIPs = 192.168.64.99/32, 10.92.0.1/32, fd00:99::/64, fd00:92::1/128`n" | Out-File -Encoding ascii za.conf
+          "[Interface]`nPrivateKey = $kb`nAddress = 10.92.0.1/30, fd00:92::1/128`nListenPort = 12902`n`n[Peer]`nPublicKey = $pa`nEndpoint = 127.0.0.1:12901`nAllowedIPs = 192.168.64.98/32, 10.90.0.1/32, fd00:98::/64, fd00:90::1/128`n" | Out-File -Encoding ascii zb.conf
 
           New-NetFirewallRule -DisplayName wgxp-wintun -Direction Inbound -Program "$PWD\wg.exe" -Action Allow | Out-Null
 
@@ -72,20 +76,28 @@ jobs:
           Get-NetAdapter | Format-Table Name, InterfaceDescription, Status
           Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -match "^10\.9" } | Format-Table InterfaceAlias, IPAddress, PrefixLength
 
+          "PHASE udp-start $(Get-Date -Format o)"
+          Get-Process wg -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, CPU, Threads
+          Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -match "192\.168\.64|10\.9" } | Format-Table DestinationPrefix, NextHop, InterfaceAlias
           $u = New-Object System.Net.Sockets.UdpClient
           $b = New-Object byte[] 1400
-          1..20000 | ForEach-Object { $u.Send($b, $b.Length, "192.168.64.99", 9999) | Out-Null }
-          1..20000 | ForEach-Object { $u.Send($b, $b.Length, "192.168.64.98", 9999) | Out-Null }
+          1..2000 | ForEach-Object { $u.Send($b, $b.Length, "192.168.64.99", 9999) | Out-Null }
+          "PHASE sent99 $(Get-Date -Format o)"
+          Get-Process wg -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, CPU, Threads
+          1..2000 | ForEach-Object { $u.Send($b, $b.Length, "192.168.64.98", 9999) | Out-Null }
+          "PHASE sent98 $(Get-Date -Format o)"
+          Get-Process wg -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, CPU, Threads
           Start-Sleep 2
 
+          "PHASE show $(Get-Date -Format o)"
           $za = .\wg.exe show za | Out-String
           $zb = .\wg.exe show zb | Out-String
           $za; $zb
           route print -4 | Select-String "192.168.64|10\.9"
           Get-Content za.log, zb.log | Select-String "failed|timed"
           if ($za -notmatch "latest_handshake" -or $zb -notmatch "latest_handshake") { throw "no handshake over loopback" }
-          $rxa = [int64][regex]::Match($za, "transfer_rx=(\d+)").Groups[1].Value
-          $rxb = [int64][regex]::Match($zb, "transfer_rx=(\d+)").Groups[1].Value
+          $rxa = [int64][regex]::Match($za, "transfer: (\d+) B received").Groups[1].Value
+          $rxb = [int64][regex]::Match($zb, "transfer: (\d+) B received").Groups[1].Value
           if ($rxa -lt 1000000 -or $rxb -lt 1000000) { throw "no decrypted tunnel traffic: rx=$rxa/$rxb" }
 
           # IPv6 phase: addresses + routes went through the v6 iphlpapi
@@ -104,8 +116,8 @@ jobs:
           $zb6 = .\wg.exe show zb | Out-String
           Get-NetIPAddress -AddressFamily IPv6 | Where-Object { $_.IPAddress -match "^fd00:9" } | Format-Table InterfaceAlias, IPAddress, PrefixLength
           route print -6 | Select-String "fd00:9"
-          $rxa6 = [int64][regex]::Match($za6, "transfer_rx=(\d+)").Groups[1].Value
-          $rxb6 = [int64][regex]::Match($zb6, "transfer_rx=(\d+)").Groups[1].Value
+          $rxa6 = [int64][regex]::Match($za6, "transfer: (\d+) B received").Groups[1].Value
+          $rxb6 = [int64][regex]::Match($zb6, "transfer: (\d+) B received").Groups[1].Value
           if ($rxa6 -le $rxa -or $rxb6 -le $rxb) { throw "no decrypted v6 tunnel traffic: rx=$rxa->$rxa6/$rxb->$rxb6" }
 
           .\wg.exe down za
