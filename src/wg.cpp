@@ -467,7 +467,7 @@ static void regpath_guid(wchar_t *key, const wchar_t *pre, s8 guid,
 // persist what TCP/IP and the miniport read at bind, then DICS_DISABLE/
 // DICS_ENABLE the devnode to force a rebind. Runs BEFORE tap_open so no
 // handle is stranded by the bounce.
-static void tap_set_mtu(s8 guid, u32 mtu)
+static b32 tap_set_mtu(s8 guid, u32 mtu)
 {
     wchar_t key[256];
     HKEY k;
@@ -511,16 +511,20 @@ static void tap_set_mtu(s8 guid, u32 mtu)
         L"SYSTEM\\CurrentControlSet\\Control\\Network\\"
         L"{4D36E972-E325-11CE-BFC1-08002BE10318}\\",
         guid, L"\\Connection");
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &k)) return;
-    wchar_t pnp[128];
-    DWORD plen = sizeof(pnp), ty = 0;
-    LONG r = RegQueryValueExW(k, L"PnpInstanceID", 0, &ty, (LPBYTE)pnp, &plen);
-    RegCloseKey(k);
-    if (r || ty != REG_SZ) return;
-    HDEVINFO hdi = SetupDiCreateDeviceInfoList(0, 0);
-    if (hdi == INVALID_HANDLE_VALUE) return;
-    SP_DEVINFO_DATA d = {sizeof(d)};
-    if (SetupDiOpenDeviceInfoW(hdi, pnp, 0, 0, &d)) {
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &k)) return false;
+    {
+        wchar_t pnp[128];
+        DWORD plen = sizeof(pnp), ty = 0;
+        LONG r = RegQueryValueExW(k, L"PnpInstanceID", 0, &ty, (LPBYTE)pnp, &plen);
+        RegCloseKey(k);
+        if (r || ty != REG_SZ) return false;
+        HDEVINFO hdi = SetupDiCreateDeviceInfoList(0, 0);
+        if (hdi == INVALID_HANDLE_VALUE) return false;
+        SP_DEVINFO_DATA d = {sizeof(d)};
+        if (!SetupDiOpenDeviceInfoW(hdi, pnp, 0, 0, &d)) {
+            SetupDiDestroyDeviceInfoList(hdi);
+            return false;
+        }
         for (i32 i = 0; i < 2; i++) {
             SP_PROPCHANGE_PARAMS p = {};
             p.ClassInstallHeader.cbSize = sizeof(p.ClassInstallHeader);
@@ -532,8 +536,9 @@ static void tap_set_mtu(s8 guid, u32 mtu)
             SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdi, &d);
             Sleep(400);
         }
+        SetupDiDestroyDeviceInfoList(hdi);
     }
-    SetupDiDestroyDeviceInfoList(hdi);
+    return true;
 }
 
 static b32 tap_ioctl(HANDLE tap, DWORD code, void *in, DWORD inlen, void *outb, DWORD outlen)
@@ -2185,7 +2190,9 @@ static i32 cmd_run(Conf *c)
         // CONFIG_TUN + DHCP_MASQ + adapter_ready all key on a v4 address;
         // a v6-only conf can't drive the TAP path (wintun can)
         if (!local) die("TAP path needs an IPv4 Address\n");
-        tap_set_mtu(guid, c->mtu);
+        // false -> registry MTU lands on the next adapter bind instead
+        if (!tap_set_mtu(guid, c->mtu))
+            tlog("MTU applies on next adapter restart\n");
         tap = tap_open(guid);
         if (tap == INVALID_HANDLE_VALUE) die("cannot open TAP device\n");
         // force a fresh DHCP discover below: an old lease would persist
