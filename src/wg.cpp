@@ -1505,33 +1505,45 @@ static i32 set_v6_addr(s8 name, const u8 *ip6, b32 add)
     return netsh6(cmd);
 }
 
+static void v6_route_cmd(char *cmd, const char *op, const u8 *m, u8 p, s8 name)
+{
+    char a6[64];
+    fmt6(m, a6);
+    i32 l = 0;
+    for (const char *s = op; *s; s++) cmd[l++] = *s;
+    for (const char *s = a6; *s; s++) cmd[l++] = *s;
+    cmd[l++] = '/';
+    if (p >= 100) cmd[l++] = (char)('0' + p / 100);
+    if (p >= 10)  cmd[l++] = (char)('0' + (p / 10) % 10);
+    cmd[l++] = (char)('0' + p % 10);
+    cmd[l++] = ' '; cmd[l++] = '"';
+    for (size i = 0; i < name.len; i++) cmd[l++] = (char)name.data[i];
+    cmd[l++] = '"'; cmd[l] = 0;
+}
+
 // add/del an on-link v6 route on the adapter. Every cidr shorter than
 // /128 installs as its two (plen+1) halves: strictly-longer prefixes are
 // the only reliable way to outrank same-length RA-learned (RIO) routes
 // on the LAN interface — and a /0 likewise becomes ::/1 + 8000::/1.
-static void v6_route(s8 name, const u8 *net, u8 plen, b32 add)
+// add is delete-then-add so retries stay idempotent; returns the last
+// netsh exit code.
+static i32 v6_route(s8 name, const u8 *net, u8 plen, b32 add)
 {
     u8 m[16];
-    i32 n = plen == 128 ? 1 : 2;
+    i32 n = plen == 128 ? 1 : 2, rc = 0;
     for (i32 i = 0; i < n; i++) {
         u8 p = plen == 128 ? 128 : (u8)(plen + 1);
         memcpy(m, net, 16);
         if (i) m[plen >> 3] |= (u8)(0x80 >> (plen & 7));
-        char cmd[256], a6[64];
-        fmt6(m, a6);
-        i32 l = 0;
-        const char *pr = add ? "add route " : "delete route ";
-        while (*pr) cmd[l++] = *pr++;
-        for (const char *s = a6; *s; s++) cmd[l++] = *s;
-        cmd[l++] = '/';
-        if (p >= 100) cmd[l++] = (char)('0' + p / 100);
-        if (p >= 10)  cmd[l++] = (char)('0' + (p / 10) % 10);
-        cmd[l++] = (char)('0' + p % 10);
-        cmd[l++] = ' '; cmd[l++] = '"';
-        for (size i2 = 0; i2 < name.len; i2++) cmd[l++] = (char)name.data[i2];
-        cmd[l++] = '"'; cmd[l] = 0;
-        netsh6(cmd);
+        char cmd[256];
+        if (add) {
+            v6_route_cmd(cmd, "delete route ", m, p, name);
+            netsh6(cmd);
+        }
+        v6_route_cmd(cmd, add ? "add route " : "delete route ", m, p, name);
+        rc = netsh6(cmd);
     }
+    return rc;
 }
 
 // forward rows for one allowed cidr; a /0 expands into the two /1 halves
@@ -1818,8 +1830,13 @@ static DWORD WINAPI route_thread(void *)
                             }
                         }
                     } else {
-                        v6_route(G.ifname, p->cidrs6[k].net,
-                                 p->cidrs6[k].plen, true);
+                        i32 rc = v6_route(G.ifname, p->cidrs6[k].net,
+                                          p->cidrs6[k].plen, true);
+                        if (rc) {
+                            allok = 0;
+                            if (!tries)
+                                tlog_err("cidr6 route failed", (DWORD)rc);
+                        }
                     }
                 }
             }
