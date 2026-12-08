@@ -2551,7 +2551,10 @@ static i32 cmd_show(Arena *a, s8 name)
         size j = 0;
         while (j < cur.len && cur.data[j] != '\n') j++;
         s8 line = {cur.data, j};
-        cur = s8{cur.data + j + 1, cur.len - j - 1};
+        // j == cur.len on a newline-less tail (truncated reply): the
+        // naive len-j-1 would wrap size negative -> endless OOB scan
+        cur = s8{cur.data + j, cur.len - j};
+        if (cur.len) { cur.data++; cur.len--; }   // and the '\n'
         if (starts_with(line, "private_key=")) continue;
         if (starts_with(line, "public_key=")) print(out, "peer: ");
         if (starts_with(line, "transfer_rx=")) {
