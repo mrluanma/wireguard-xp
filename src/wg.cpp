@@ -1056,6 +1056,7 @@ static struct {
 // advertisements) — serialized on tqlock like udpq_push
 static void tapq_push(const u8 *d, u32 n)
 {
+    if (n > sizeof(tq.data[0])) { prof_count[14]++; return; }
     EnterCriticalSection(&tqlock);
     u32 t = tq.tail;
     while (t - tq.head >= TQ) {
