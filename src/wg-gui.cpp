@@ -98,11 +98,15 @@ static s8 run_capture(Arena *a, wchar_t *cmdline)
     }
     CloseHandle(pi.hThread);
     CloseHandle(wr);
+    // bound the child first: a hung child that keeps its stdout open
+    // would block the ReadFile (and the GUI) forever. After the
+    // process dies its pipe end is closed, so the read always returns.
+    if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT)
+        TerminateProcess(pi.hProcess, 1);
     u8   *buf = alloc<u8>(a, 1 << 12);
     DWORD got = 0;
     ReadFile(rd, buf, 1 << 12, &got, 0);
     CloseHandle(rd);
-    WaitForSingleObject(pi.hProcess, 10000);
     CloseHandle(pi.hProcess);
     return s8{buf, (size)got};
 }
