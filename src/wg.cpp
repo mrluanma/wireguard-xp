@@ -17,6 +17,7 @@
 #include <iphlpapi.h>
 #include <setupapi.h>
 #include <newdev.h>
+#include <sddl.h>
 
 // ---------------------------------------------------------------------------
 // host services for the Rust staticlib
@@ -1345,6 +1346,13 @@ static DWORD WINAPI pipe_thread(void *)
     i32 nl = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)G.conf->name.data,
                                  (i32)G.conf->name.len, wname + 14, 110);
     wname[14 + nl] = 0;
+    // the UAPI dump carries the interface private key: restrict the
+    // pipe to SYSTEM + Administrators — the default DACL would let
+    // any local user read it
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), 0, FALSE};
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1,
+        &sa.lpSecurityDescriptor, 0);
     // the first instance carries FILE_FLAG_FIRST_PIPE_INSTANCE so a
     // second "wg run" on the same conf fails here and quits — two
     // tunnels would silently split the shared UDP port's datagrams and
@@ -1355,7 +1363,7 @@ static DWORD WINAPI pipe_thread(void *)
     HANDLE h0 = CreateNamedPipeW(wname,
                                  PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                  PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                 8, 8192, 8192, 0, 0);
+                                 8, 8192, 8192, 0, &sa);
     if (h0 == INVALID_HANDLE_VALUE) {
         const char *m = GetLastError() == ERROR_ACCESS_DENIED
                       ? "a tunnel with this name is already running\n"
@@ -1367,7 +1375,7 @@ static DWORD WINAPI pipe_thread(void *)
     for (;;) {
         HANDLE h = CreateNamedPipeW(wname, PIPE_ACCESS_DUPLEX,
                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                    8, 8192, 8192, 0, 0);
+                                    8, 8192, 8192, 0, &sa);
         if (h == INVALID_HANDLE_VALUE) {
             tlog("CreateNamedPipe failed\n");
             return 0;
