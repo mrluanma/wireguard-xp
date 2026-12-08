@@ -1751,23 +1751,29 @@ static DWORD WINAPI route_thread(void *)
         }
         for (i32 i = 0; i < G.conf->npeers; i++) {
             Peer *p = G.peers + i;
-            u32 eph = p->ep.ss_family == AF_INET
-                    ? ntohl(((sockaddr_in *)&p->ep)->sin_addr.s_addr) : 0;
+            // snapshot the endpoint under the lock: udp_loop rewrites it
+            // on roam and a torn read would install a route for garbage
+            sockaddr_storage ep;
+            EnterCriticalSection(&G.lock);
+            ep = p->ep;
+            LeaveCriticalSection(&G.lock);
+            u32 eph = ep.ss_family == AF_INET
+                    ? ntohl(((sockaddr_in *)&ep)->sin_addr.s_addr) : 0;
             if (eph && (eph >> 24) != 127 && G.esc_gw) {   // no /32 for loopback
                 MIB_IPFORWARDROW r;
-                escape_row((sockaddr_in *)&p->ep, &r);
+                escape_row((sockaddr_in *)&ep, &r);
                 DWORD gle = CreateIpForwardEntry(&r);
                 if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
                     allok = 0;
                     if (tries == 0) tlog_err("escape route failed", gle);
                 }
-            } else if (G.wt_sess && p->ep.ss_family == AF_INET6
+            } else if (G.wt_sess && ep.ss_family == AF_INET6
                        && !p->esc6_if) {
                 // v6 endpoint escape (Vista+ only — XP has no v6 route
                 // API). Link-local is on-link on its scope; an address
                 // under a LAN on-link prefix goes direct; anything else
                 // needs the v6 default gateway
-                const sockaddr_in6 *e6 = (const sockaddr_in6 *)&p->ep;
+                const sockaddr_in6 *e6 = (const sockaddr_in6 *)&ep;
                 const u8 *a = e6->sin6_addr.u.Byte;
                 b32 loop6 = !memcmp(a, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1", 16);
                 if (!loop6) {
