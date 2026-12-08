@@ -266,7 +266,10 @@ static Conf *parse_conf(Arena *a, s8 path)
         if (!line.len || line.data[0] == '#' || line.data[0] == ';') continue;
 
         if (line.data[0] == '[') {
-            s8 sec = trim(s8{line.data + 1, line.len - 2});
+            // a bare "[" would underflow len-2 into a giant s8
+            s8 sec = line.len >= 2
+                   ? trim(s8{line.data + 1, line.len - 2})
+                   : s8{};
             peer = 0;
             if (sec == "Peer") {
                 if (c->npeers == countof(c->peers)) die("too many peers\n");
