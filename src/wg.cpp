@@ -635,6 +635,7 @@ struct Tun {
     s8         guid;              // adapter NetCfgInstanceId
     s8         ifname;            // "Local Area Connection N" (netsh v6)
     b32        v6ready;           // v6 stack up + address assigned
+    s8         dns_old = {};      // NameServer before set_dns (absent = delete)
     HANDLE     quit;              // event: set to stop
     u64        tsc_per_ms;        // calibrated rdtsc rate
     CRITICAL_SECTION lock;
@@ -1442,8 +1443,31 @@ static void set_dns(s8 guid, s8 dns)
     lstrcpyW(key, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\");
     lstrcatW(key, towide(perm, guid));
     HKEY k;
-    if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, 0, 0, KEY_WRITE, 0, &k, 0)) {
+    if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, 0, 0, KEY_ALL_ACCESS, 0, &k, 0)) {
+        // stash the prior NameServer so restore_dns can put it back
+        u8 old[256];
+        DWORD olen = sizeof(old), oty = 0;
+        if (!RegQueryValueExA(k, "NameServer", 0, &oty, old, &olen)
+            && oty == REG_SZ && olen > 1)
+            G.dns_old = copy(perm, s8{old, (size)olen - 1});
         RegSetValueExA(k, "NameServer", 0, REG_SZ, flat, (DWORD)n + 1);
+        RegCloseKey(k);
+    }
+}
+
+// put back whatever NameServer held before set_dns (absent = delete)
+static void restore_dns(s8 guid)
+{
+    wchar_t key[256];
+    lstrcpyW(key, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\");
+    lstrcatW(key, towide(perm, guid));
+    HKEY k;
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS, &k)) {
+        if (G.dns_old.len)
+            RegSetValueExA(k, "NameServer", 0, REG_SZ, G.dns_old.data,
+                           (DWORD)G.dns_old.len + 1);
+        else
+            RegDeleteValueA(k, "NameServer");
         RegCloseKey(k);
     }
 }
@@ -2168,6 +2192,7 @@ static i32 cmd_run(Conf *c)
                                         c->plen6);
         else set_v6_addr(G.ifname, c->ip6, false);
     }
+    if (c->dns.len && guid.data) restore_dns(guid);
     return 0;
 }
 
