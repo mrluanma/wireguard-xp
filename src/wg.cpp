@@ -1965,7 +1965,8 @@ static i32 cmd_run(Conf *c)
     sockaddr_in bind_addr = {};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_port = htons((u16)c->listen);
-    bind(udp, (sockaddr *)&bind_addr, sizeof(bind_addr));
+    if (bind(udp, (sockaddr *)&bind_addr, sizeof(bind_addr)))
+        die("UDP bind failed\n");
     i32 blen = sizeof(bind_addr);
     if (!getsockname(udp, (sockaddr *)&bind_addr, &blen))
         c->listen = ntohs(bind_addr.sin_port);
@@ -2042,7 +2043,8 @@ static i32 cmd_run(Conf *c)
         sockaddr_in6 b6 = {};
         b6.sin6_family = AF_INET6;
         b6.sin6_port = htons((u16)c->listen);
-        bind(G.udp6, (sockaddr *)&b6, sizeof(b6));
+        if (bind(G.udp6, (sockaddr *)&b6, sizeof(b6)))
+            die("UDPv6 bind failed\n");
         break;
     }
 
