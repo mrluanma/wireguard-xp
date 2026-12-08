@@ -574,17 +574,11 @@ static s8 selected_name(void)
     return name;
 }
 
-static void show_status(s8 name)
+static s8 status_text(Arena *a, s8 name)
 {
-    u8 *save = scratch->beg;
-    name = copy(scratch, name);
-    s8 reply = uapi_call(scratch, name, "get=1\n\n");
-    if (!reply.data) {
-        set_status(concat(scratch, name, s8{"  (not running)"}));
-        scratch->beg = save;
-        return;
-    }
-    bufout b = {alloc<u8>(scratch, 1 << 16), 0, 1 << 16, 0};
+    s8 reply = uapi_call(a, name, "get=1\n\n");
+    if (!reply.data) return concat(a, name, s8{"  (not running)"});
+    bufout b = {alloc<u8>(a, 1 << 16), 0, 1 << 16, 0};
     print(&b, name); print(&b, "  (running)\n\n");
     s8 cur = reply;
     while (cur.len) {
@@ -615,50 +609,103 @@ static void show_status(s8 name)
         }
         print(&b, "\n");
     }
-    set_status(s8{b.buf, b.len});
-    scratch->beg = save;
+    return s8{b.buf, b.len};
 }
 
 // --- activate / deactivate ------------------------------------------------------
 
+// Blocking work (process spawn, pipe calls, sleeps) runs off the UI
+// thread on a private heap arena — scratch/perm are main-thread only.
+// Completion arrives as WM_OP_DONE: OP_UP/OP_DOWN refresh the list,
+// OP_STATUS carries the formatted text.  o->text points into o->mem,
+// so the Op is freed by the WM_OP_DONE handler, not the thread.
+
+#define WM_OP_DONE (WM_APP + 1)
+
+enum { OP_UP, OP_DOWN, OP_STATUS };
+
+struct Op {
+    i32     op;
+    b32     failed;
+    wchar_t name[64];
+    s8      text;
+    u8      mem[192 << 10];
+};
+
+static volatile LONG status_busy;    // at most one status poll in flight
+
+static DWORD WINAPI op_thread(void *arg)
+{
+    Op *o = (Op *)arg;
+    Arena a(o->mem, sizeof(o->mem));
+    s8 name = fromwide(&a, o->name, (size)lstrlenW(o->name));
+    if (o->op == OP_UP) {
+        s8 conf = concat(&a, confdir, s8{"\\"});
+        conf = concat(&a, conf, name);
+        conf = concat(&a, conf, s8{".conf"});
+        bufout b = {alloc<u8>(&a, 1 << 12), 0, 1 << 12, 0};
+        print(&b, "\"");
+        print(&b, confdir);
+        print(&b, "\\wg.exe\" run \"");
+        print(&b, conf);
+        print(&b, "\"");
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessW(0, towide(&a, s8{b.buf, b.len}), 0, 0, 0,
+                            CREATE_NO_WINDOW, 0, 0, &si, &pi)) {
+            o->failed = 1;
+        } else {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            Sleep(1500);    // let wg.exe create its pipe before rescan
+        }
+    } else if (o->op == OP_DOWN) {
+        uapi_call(&a, name, "down=1\n\n");
+        Sleep(500);         // let the tunnel tear down before rescan
+    } else {
+        o->text = status_text(&a, name);
+    }
+    PostMessageW(mainw, WM_OP_DONE, (WPARAM)o->op, (LPARAM)o);
+    return 0;
+}
+
+static void kick_op(i32 op, s8 name)
+{
+    Op *o = (Op *)HeapAlloc(GetProcessHeap(), 0, sizeof(Op));
+    if (!o) return;
+    o->op = op;
+    o->failed = 0;
+    o->text = s8{};
+    lstrcpynW(o->name, towide(scratch, name), (i32)countof(o->name));
+    HANDLE t = CreateThread(0, 0, op_thread, o, 0, 0);
+    if (t) {
+        CloseHandle(t);
+    } else {
+        HeapFree(GetProcessHeap(), 0, o);
+        if (op == OP_STATUS) InterlockedExchange(&status_busy, 0);
+        else set_status(s8{"worker thread failed"});
+    }
+}
+
 static void activate(s8 name)
 {
-    u8 *save = scratch->beg;
-    name = copy(scratch, name);
-    s8 conf = concat(scratch, confdir, s8{"\\"});
-    conf = concat(scratch, conf, name);
-    conf = concat(scratch, conf, s8{".conf"});
-    bufout b = {alloc<u8>(scratch, 1 << 12), 0, 1 << 12, 0};
-    print(&b, "\"");
-    print(&b, confdir);
-    print(&b, "\\wg.exe\" run \"");
-    print(&b, conf);
-    print(&b, "\"");
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(0, towide(scratch, s8{b.buf, b.len}), 0, 0, 0,
-                        CREATE_NO_WINDOW, 0, 0, &si, &pi)) {
-        set_status(s8{"failed to start wg.exe"});
-    } else {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        Sleep(1500);
-        scan_confs();
-    }
-    scratch->beg = save;
+    kick_op(OP_UP, name);
 }
 
 static void deactivate(s8 name)
 {
-    u8 *save = scratch->beg;
-    name = copy(scratch, name);
-    uapi_call(scratch, name, "down=1\n\n");
-    Sleep(500);
-    scan_confs();
-    scratch->beg = save;
+    kick_op(OP_DOWN, name);
+}
+
+// a wedged pipe can hold uapi_call for ~70s; don't let the 3s timer
+// pile up status workers
+static void show_status(s8 name)
+{
+    if (!name.data || InterlockedExchange(&status_busy, 1)) return;
+    kick_op(OP_STATUS, name);
 }
 
 // --- window ---------------------------------------------------------------------
@@ -725,6 +772,20 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             scratch->beg = save;
         }
         return 0;
+    case WM_OP_DONE: {
+        Op *o = (Op *)lp;
+        if (o) {
+            if (wp == OP_STATUS) {
+                InterlockedExchange(&status_busy, 0);
+                if (o->text.data) set_status(o->text);
+            } else if (o->failed) {
+                set_status(s8{"failed to start wg.exe"});
+            }
+            HeapFree(GetProcessHeap(), 0, o);
+        }
+        if (wp == OP_UP || wp == OP_DOWN) scan_confs();
+        return 0;
+    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
