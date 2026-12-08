@@ -166,7 +166,8 @@ static i32 parse_ipv6(s8 s, u8 *n)
     if (slash < len) {
         size k = slash + 1;
         while (k < len && s.data[k] >= '0' && s.data[k] <= '9') k++;
-        if (!parse_int(s8{s.data + slash + 1, k - slash - 1}, &plen)
+        if (k < len   // trailing junk after the prefix length ("::/64x")
+            || !parse_int(s8{s.data + slash + 1, k - slash - 1}, &plen)
             || plen < 0 || plen > 128) return -1;
     }
     while (i < slash) {
