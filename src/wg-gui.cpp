@@ -779,6 +779,9 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_OP_DONE: {
+        // set_status allocs ~2x the reply into scratch every 3s poll —
+        // save/restore or the arena OOM-spins after ~20 min of uptime
+        u8 *save = scratch->beg;
         Op *o = (Op *)lp;
         if (o) {
             if (wp == OP_STATUS) {
@@ -790,6 +793,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             HeapFree(GetProcessHeap(), 0, o);
         }
         if (wp == OP_UP || wp == OP_DOWN) scan_confs();
+        scratch->beg = save;
         return 0;
     }
     case WM_DESTROY:
