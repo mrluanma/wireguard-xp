@@ -388,7 +388,10 @@ static i64 now_ms()
             if (!RegQueryValueExW(k, L"LastStamp", 0, &ty, (LPBYTE)&sv, &sz)
                 && ty == REG_QWORD && sz == sizeof(sv)) {
                 InterlockedCompareExchange64(&last, (i64)sv, 0);
-                off = (i64)sv - m;
+                // i386 has no atomic 64-bit store: a plain write can
+                // tear against the CAS below, and a torn `off` emits a
+                // garbage stamp that `last` then ratchets up for good
+                InterlockedExchange64(&off, (i64)sv - m);
             }
             RegCloseKey(k);
         }
