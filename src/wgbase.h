@@ -163,16 +163,6 @@ struct Slice {
 // ---------------------------------------------------------------------------
 // utilities
 
-static u64 hash64(s8 s)
-{
-    u64 h = 0x100;
-    for (size i = 0; i < s.len; i++) {
-        h ^= s.data[i] & 255;
-        h *= 1111111111111111111u;
-    }
-    return h;
-}
-
 static s8 copy(Arena *a, s8 s)
 {
     s8 r = s;
@@ -288,17 +278,6 @@ static void print(bufout *b, const char *s) { print(b, s8{(u8 *)s, (size)strlen(
 
 // ---------------------------------------------------------------------------
 // utf8 <-> utf16 (for *W APIs)
-
-static i32 utf16len(s8 s)
-{
-    i32 n = 0;
-    for (size i = 0; i < s.len; i++) {
-        u8 c = s.data[i];
-        n += (c & 0xc0) != 0x80;
-        if (c >= 0xf0) n++;  // surrogate pair
-    }
-    return n;
-}
 
 static wchar_t *towide(Arena *a, s8 s)
 {
