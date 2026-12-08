@@ -1312,6 +1312,10 @@ static DWORD WINAPI pipe_conn(void *arg)
     // big buffer: must not live on the stack — a >4KB frame skips the stack
     // guard page (no chkstk in this build) and faults on thread entry
     u8 *reply = (u8 *)HeapAlloc(GetProcessHeap(), 0, 8192);
+    if (!reply) {
+        CloseHandle(h);
+        return 0;
+    }
     bufout b = {reply, 0, 8192, h};
     if (!memcmp(cmd, "get=1", 5)) {
         uapi_dump(&b);
