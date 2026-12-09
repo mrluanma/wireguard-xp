@@ -621,7 +621,18 @@ static b32 loadproc(HMODULE m, const char *n, void *out)
 
 static b32 wintun_load()
 {
-    HMODULE dll = LoadLibraryW(L"wintun.dll");
+    // load by full exe-relative path, not the bare name: the process is
+    // elevated, and a bare name falls through the DLL search order
+    // (including the current directory) whenever the DLL is missing
+    // beside the exe — a plantable path into an admin process
+    wchar_t path[MAX_PATH];
+    i32 ml = GetModuleFileNameW(0, path, MAX_PATH);
+    if (!ml || ml >= MAX_PATH - 12) return 0;
+    i32 last = 0;
+    for (i32 i = 0; i < ml; i++)
+        if (path[i] == L'\\' || path[i] == L'/') last = i;
+    lstrcpyW(path + last + 1, L"wintun.dll");
+    HMODULE dll = LoadLibraryW(path);
     if (!dll) return 0;
     const char *names[] = {
         "WintunCreateAdapter", "WintunOpenAdapter", "WintunCloseAdapter",
