@@ -11,7 +11,7 @@ WINDRES := i686-w64-mingw32-windres
 # inside our own strlen/mem* implementations into a call to the very
 # function being defined -> tail-call to itself -> infinite jmp $
 CFLAGS  := -Os -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables \
-           -fno-stack-protector -mno-stack-arg-probe -static -nostdlib -Wall -Wextra -Isrc \
+           -fno-stack-protector -static -nostdlib -Wall -Wextra -Isrc \
            -fno-tree-loop-distribute-patterns $(ARCHFLAGS)
 LDLIBS  := -lgcc -lkernel32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -liphlpapi -lshell32 -lcomctl32
 

@@ -1570,8 +1570,8 @@ static DWORD WINAPI pipe_conn(void *arg)
         CloseHandle(h);
         return 0;
     }
-    // big buffer: must not live on the stack — a >4KB frame skips the stack
-    // guard page (no chkstk in this build) and faults on thread entry
+    // big buffer: heap rather than stack (8KB frames are wasteful even
+    // though the __alloca probe now makes them safe)
     u8 *reply = (u8 *)HeapAlloc(GetProcessHeap(), 0, 8192);
     if (!reply) {
         CloseHandle(h);

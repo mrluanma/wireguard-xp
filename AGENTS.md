@@ -65,10 +65,11 @@ install-tap|bench`.
 
 ## Hard-won gotchas
 
-- **No stack probes** (`-mno-stack-arg-probe`): a function with a >4KB frame
-  skips the guard page on a fresh thread stack and SEGVs on entry — invisible
-  to SetUnhandledExceptionFilter. Keep big buffers in heap/arena (see
-  `pipe_conn`'s reply buffer). Audit: `objdump -d wg.exe | grep 'sub.*0x[0-9a-f]*,%esp'`.
+- **Stack probes are active**: frames >4KB emit calls to libgcc's `__alloca`,
+  which touches every page so the guard page grows the stack correctly.
+  (Historically `-mno-stack-arg-probe` made big frames SEGV silently on
+  thread entry; that flag is gone — don't re-add it. Big buffers still
+  belong in heap/arena for frame economy.)
 - **Arenas are not thread-safe**: only touch `perm` under `G.lock` or on the
   main thread. `tlog`/`uapi_dump` already lock; pipe paths use stack/heap.
 - **TAP addressing**: the tap0901 adapter is DHCP-mode — `AddIPAddress` gets
