@@ -613,6 +613,7 @@ static struct {
     DWORD  (WINAPI *delete_fwd2)(const void *);
     DWORD  (WINAPI *delete_unicast)(const void *);
     DWORD  (WINAPI *fwd_table2)(u16, void **);      // GetIpForwardTable2
+    DWORD  (WINAPI *unicast_table)(u16, void **);   // GetUnicastIpAddressTable
     void   (WINAPI *free_mib)(void *);             // FreeMibTable
 } wt;
 
@@ -662,6 +663,7 @@ static b32 wintun_load()
         && loadproc(ip, "DeleteIpForwardEntry2", &wt.delete_fwd2)
         && loadproc(ip, "DeleteUnicastIpAddressEntry", &wt.delete_unicast)
         && loadproc(ip, "GetIpForwardTable2", &wt.fwd_table2)
+        && loadproc(ip, "GetUnicastIpAddressTable", &wt.unicast_table)
         && loadproc(ip, "FreeMibTable", &wt.free_mib);
 }
 
@@ -755,6 +757,42 @@ static void wintun_del_addr6(u64 luid, u32 ifidx, const u8 *ip6, u8 plen)
     u8 row[80];
     v6_row(row, ip6, plen, luid, ifidx);
     wt.delete_unicast(row);
+}
+
+// crash recovery: rows are created Publish+Immortal so they survive the
+// session, but a crash or forced kill never runs the shutdown cleanup.
+// The adapter is reused by name across runs, so anything already sitting
+// on this LUID at startup is stale by definition — delete it before
+// re-adding, otherwise CreateUnicastIpAddressEntry/CreateIpForwardEntry2
+// collide with ghosts. Stack-owned v6 link-local rows are left alone.
+// Rows are 80/104 bytes with the same hand-packed offsets used at create
+// time; tables are NumEntries u32 then rows 8-aligned at offset 8
+static void wintun_reconcile(u64 luid)
+{
+    void *t = 0;
+    if (!wt.unicast_table((u16)AF_UNSPEC, &t) && t) {
+        u32 n = *(u32 *)t;
+        u8 *rows = (u8 *)t + 8;
+        for (u32 i = 0; i < n; i++) {
+            u8 *r = rows + i * 80;
+            if (*(u64 *)(r + 32) != luid) continue;
+            if (*(u16 *)r == AF_INET6 && r[8] == 0xfe && (r[9] & 0xc0) == 0x80)
+                continue;
+            wt.delete_unicast(r);
+        }
+        wt.free_mib(t);
+    }
+    t = 0;
+    if (!wt.fwd_table2((u16)AF_UNSPEC, &t) && t) {
+        u32 n = *(u32 *)t;
+        u8 *rows = (u8 *)t + 8;
+        for (u32 i = 0; i < n; i++) {
+            u8 *r = rows + i * 104;
+            if (*(u64 *)r == luid)
+                wt.delete_fwd2(r);
+        }
+        wt.free_mib(t);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2376,6 +2414,7 @@ static i32 cmd_run(Conf *c)
         if (wt.luid_to_index(&luid, &ifidx) || !ifidx)
             die("wintun adapter has no ifindex\n");
         G.if_index = ifidx;
+        wintun_reconcile(luid);
         if (local && !wintun_set_addr(luid, ifidx, local, mask))
             tlog("CreateUnicastIpAddressEntry failed\n");
         netsh_mtu(ifidx, c->mtu);
