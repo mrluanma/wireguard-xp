@@ -1759,35 +1759,61 @@ static void restore_dns(s8 guid)
     }
 }
 
+// fetch the adapter list into a heap block; caller HeapFrees. The size
+// is queried first — a fixed-cap static buffer returns
+// ERROR_BUFFER_TOO_SMALL and drops every adapter on machines with more
+// NICs than fit
+static IP_ADAPTER_INFO *adapters()
+{
+    DWORD len = 0;
+    // a NULL buffer always fails with ERROR_BUFFER_TOO_SMALL (111; mingw
+    // doesn't define it) and the required size — no adapters means len
+    // stays 0
+    GetAdaptersInfo(0, &len);
+    if (!len) return 0;
+    IP_ADAPTER_INFO *info = (IP_ADAPTER_INFO *)HeapAlloc(GetProcessHeap(), 0, len);
+    if (!info) return 0;
+    if (GetAdaptersInfo(info, &len)) {
+        HeapFree(GetProcessHeap(), 0, info);
+        return 0;
+    }
+    return info;
+}
+
 // NetCfgInstanceId of the adapter with this ifindex (wintun path — the
 // tap path enumerates the class key by ComponentId instead)
 static s8 nic_guid_by_index(Arena *a, u32 want)
 {
-    static IP_ADAPTER_INFO info[32];   // >4KB frames fault without stack probes
-    DWORD len = sizeof(info);
-    if (GetAdaptersInfo(info, &len)) return s8{};
+    IP_ADAPTER_INFO *info = adapters();
+    if (!info) return s8{};
+    s8 r = {};
     for (IP_ADAPTER_INFO *it = info; it; it = it->Next)
-        if (it->Index == want)
-            return copy(a, s8{(u8 *)it->AdapterName,
-                              (size)strlen(it->AdapterName)});
-    return s8{};
+        if (it->Index == want) {
+            r = copy(a, s8{(u8 *)it->AdapterName,
+                           (size)strlen(it->AdapterName)});
+            break;
+        }
+    HeapFree(GetProcessHeap(), 0, info);
+    return r;
 }
 
 // adapter's DHCP_MASQ address arrives asynchronously; routes via the link's
 // remote end can only be installed once the interface holds a real address
 static u32 adapter_ready(s8 guid)
 {
-    static IP_ADAPTER_INFO info[32];   // >4KB frames fault without stack probes
-    DWORD len = sizeof(info);
-    if (GetAdaptersInfo(info, &len)) return 0;
-    for (IP_ADAPTER_INFO *it = info; it && (u8 *)it < (u8 *)info + len; it = it->Next) {
+    IP_ADAPTER_INFO *info = adapters();
+    if (!info) return 0;
+    u32 r = 0;
+    for (IP_ADAPTER_INFO *it = info; it; it = it->Next) {
         s8 gn = {(u8 *)it->AdapterName, (size)strlen(it->AdapterName)};
         if (!(gn == guid)) continue;
         char *ip = it->IpAddressList.IpAddress.String;
         if (!lstrcmpA(ip, "0.0.0.0") || !memcmp(ip, "169.254.", 8)) continue;
-        return it->Index;
+        r = it->Index;
+        break;
     }
-    return 0;
+    HeapFree(GetProcessHeap(), 0, info);
+    return r;
 }
 
 // adapter's connection name ("Local Area Connection N") — XP has no v6
