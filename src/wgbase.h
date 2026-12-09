@@ -375,10 +375,14 @@ static s8 slurp(Arena *a, const wchar_t *path)
     return s8{buf, (size)got};
 }
 
-// unix epoch milliseconds, but strictly increasing: sanstun feeds this
-// to both its protocol timers and the TAI64N handshake stamp, and equal
-// millisecond values would emit equal stamps. The system clock is
-// trusted — clamp each call strictly above the last return.
+// unix epoch milliseconds, clamped non-decreasing: sanstun requires
+// time to never go backwards, but nothing requires strict increase —
+// reinitiations are seconds apart, so equal millisecond stamps can't
+// collide in practice. A strictly-increasing clamp would ratchet: this
+// is called per packet, so on a 10-15ms-ticked XP clock every call
+// within one tick advanced protocol time another millisecond, running
+// rekey/keepalive/cookie timers fast under load and pinning the clock
+// ahead of wall time forever after.
 static i64 now_ms()
 {
     static volatile i64 last;
@@ -390,8 +394,9 @@ static i64 now_ms()
 
     for (;;) {
         i64 cur = InterlockedCompareExchange64(&last, 0, 0);
-        i64 nv = w > cur ? w : cur + 1;
-        if (InterlockedCompareExchange64(&last, nv, cur) == cur)
+        i64 nv = w > cur ? w : cur;
+        if (nv == cur
+            || InterlockedCompareExchange64(&last, nv, cur) == cur)
             return nv - 11644473600000LL;
     }
 }
