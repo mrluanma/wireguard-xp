@@ -2357,6 +2357,15 @@ static i32 cmd_run(Conf *c)
     // UDP socket
     SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (udp == INVALID_SOCKET) die("socket failed\n");
+    // exclusive bind: without it any local process can SO_REUSEADDR the
+    // same port and hijack an indeterminate share of the tunnel's
+    // datagrams (no special privileges needed). Available since NT4SP4,
+    // admin-only on XP — which the tunnel always is
+    {
+        i32 excl = 1;
+        setsockopt(udp, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (const char *)&excl, 4);
+    }
     {
         // don't let an ICMP port-unreachable poison the socket: a
         // recorded WSAECONNRESET otherwise latches recvfrom indefinitely
@@ -2463,6 +2472,11 @@ static i32 cmd_run(Conf *c)
         }
     }
     if (G.udp6 != INVALID_SOCKET) {
+        {
+            i32 excl = 1;
+            setsockopt(G.udp6, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       (const char *)&excl, 4);
+        }
         DWORD b = FALSE, ret = 0;
         WSAIoctl(G.udp6, SIO_UDP_CONNRESET, &b, sizeof(b), 0, 0, &ret, 0, 0);
         i32 sbuf = 4 << 20;
