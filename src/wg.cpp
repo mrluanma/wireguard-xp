@@ -1153,8 +1153,24 @@ static DWORD WINAPI tapw_thread(void *)
                 wt.send(G.wt_sess, p);
             }
         } else if (!WriteFile(G.tap, tq.data[i], tq.len[i], &w, &ov)
-            && GetLastError() == ERROR_IO_PENDING)
-            GetOverlappedResult(G.tap, &ov, &w, TRUE);
+            && GetLastError() == ERROR_IO_PENDING) {
+            // bounded completion wait: a wedged TAP write must not pin
+            // shutdown. CancelIo only cancels the calling thread's I/O
+            // before Vista — but this IS the issuing thread, so cancel
+            // and leave rather than relying on TerminateThread, which
+            // can catch a thread mid-HeapAlloc and orphan the heap lock
+            for (;;) {
+                if (WaitForSingleObject(ov.hEvent, 100) == WAIT_OBJECT_0) {
+                    GetOverlappedResult(G.tap, &ov, &w, FALSE);
+                    break;
+                }
+                if (WaitForSingleObject(G.quit, 0) == WAIT_OBJECT_0) {
+                    CancelIo(G.tap);
+                    WaitForSingleObject(ov.hEvent, 250);
+                    return 0;
+                }
+            }
+        }
         prof_cycles[11] += rdtsc() - t0;
         prof_count[11]++;
         b32 full = tq.tail - h >= TQ;               // see udpw_thread
