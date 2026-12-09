@@ -399,6 +399,12 @@ static Conf *parse_conf(Arena *a, s8 path)
     size dot = base.len;
     while (dot && base.data[dot - 1] != '.') dot--;
     c->name = copy(a, s8{base.data, dot ? dot - 1 : base.len});
+    // pipe_name truncates the stem at 110 wide chars; reject longer
+    // names outright instead of letting two long stems silently
+    // collide on the same control pipe
+    if (MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)c->name.data,
+                            (i32)c->name.len, 0, 0) > 110)
+        die("config file name too long\n");
     return c;
 }
 
