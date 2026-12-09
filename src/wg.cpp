@@ -750,6 +750,8 @@ struct Peer : PeerCfg {
     b32           esc6_gwd = 0;   // ... via esc6_gw (vs on-link direct)
     b32           esc6_ours = 0;  // we added it (vs pre-existing)
     u8            esc6_addr[16];  // ...for this endpoint
+    u16           cidr_own = 0;   // bit k*2+j: we created row j of cidrs[k]
+    u16           cidr6_own = 0;  // ...same for cidrs6 (wintun rows only)
 };
 
 struct Tun {
@@ -2117,13 +2119,19 @@ static DWORD WINAPI route_thread(void *)
                 // needs the v6 default gateway
                 const sockaddr_in6 *e6 = (const sockaddr_in6 *)&ep;
                 const u8 *a = e6->sin6_addr.u.Byte;
-                // roamed? drop the escape for the previous endpoint
+                // roamed? drop the escape for the previous endpoint —
+                // but only if we created it: a pre-existing row is not
+                // ours to delete. Either way forget it so the new
+                // endpoint gets a fresh escape below
                 if (p->esc6_if && memcmp(p->esc6_addr, a, 16)) {
-                    u8 old[112];
-                    escape6_row(old, p->esc6_addr, p->esc6_if,
-                                p->esc6_gwd ? G.esc6_gw : 0);
-                    wt.delete_fwd2(old);
+                    if (p->esc6_ours) {
+                        u8 old[112];
+                        escape6_row(old, p->esc6_addr, p->esc6_if,
+                                    p->esc6_gwd ? G.esc6_gw : 0);
+                        wt.delete_fwd2(old);
+                    }
                     p->esc6_if = 0;
+                    p->esc6_ours = 0;
                 }
                 b32 loop6 = !memcmp(a, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1", 16);
                 if (!loop6 && !p->esc6_if) {
@@ -2156,7 +2164,8 @@ static DWORD WINAPI route_thread(void *)
                     i32 n = cidr_rows2(p->cidrs + k, rows, G.wt_luid, idx);
                     for (i32 j = 0; j < n; j++) {
                         DWORD gle = wt.create_fwd2(rows[j]);
-                        if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                        if (!gle) p->cidr_own |= (u16)(1 << (k * 2 + j));
+                        else if (gle != ERROR_OBJECT_ALREADY_EXISTS) {
                             allok = 0;
                             if (tries == 0) tlog_err("cidr route failed", gle);
                         }
@@ -2166,7 +2175,8 @@ static DWORD WINAPI route_thread(void *)
                     i32 n = cidr_rows(p->cidrs + k, rows, htonl(G.tun_remote), idx);
                     for (i32 j = 0; j < n; j++) {
                         DWORD gle = CreateIpForwardEntry(rows + j);
-                        if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                        if (!gle) p->cidr_own |= (u16)(1 << (k * 2 + j));
+                        else if (gle != ERROR_OBJECT_ALREADY_EXISTS) {
                             allok = 0;
                             if (tries == 0) tlog_err("cidr route failed", gle);
                         }
@@ -2181,7 +2191,8 @@ static DWORD WINAPI route_thread(void *)
                                             G.wt_luid, idx);
                         for (i32 j = 0; j < n; j++) {
                             DWORD gle = wt.create_fwd2(rows[j]);
-                            if (gle && gle != ERROR_OBJECT_ALREADY_EXISTS) {
+                            if (!gle) p->cidr6_own |= (u16)(1 << (k * 2 + j));
+                            else if (gle != ERROR_OBJECT_ALREADY_EXISTS) {
                                 allok = 0;
                                 if (!tries)
                                     tlog_err("cidr6 route failed", gle);
@@ -2486,13 +2497,15 @@ static i32 cmd_run(Conf *c)
                     i32 n = cidr_rows2(c->peers[i].cidrs + k, rows,
                                        G.wt_luid, G.if_index);
                     for (i32 j = 0; j < n; j++)
-                        wt.delete_fwd2(rows[j]);
+                        if (G.peers[i].cidr_own & (1 << (k * 2 + j)))
+                            wt.delete_fwd2(rows[j]);
                 } else {
                     MIB_IPFORWARDROW rows[2];
                     i32 n = cidr_rows(c->peers[i].cidrs + k, rows,
                                       htonl(remote), G.if_index);
                     for (i32 j = 0; j < n; j++)
-                        DeleteIpForwardEntry(rows + j);
+                        if (G.peers[i].cidr_own & (1 << (k * 2 + j)))
+                            DeleteIpForwardEntry(rows + j);
                 }
             }
             if (G.v6ready) {
@@ -2502,7 +2515,8 @@ static i32 cmd_run(Conf *c)
                         i32 n = cidr6_rows2(c->peers[i].cidrs6 + k, rows,
                                             G.wt_luid, G.if_index);
                         for (i32 j = 0; j < n; j++)
-                            wt.delete_fwd2(rows[j]);
+                            if (G.peers[i].cidr6_own & (1 << (k * 2 + j)))
+                                wt.delete_fwd2(rows[j]);
                     } else {
                         v6_route(G.ifname, c->peers[i].cidrs6[k].net,
                                  c->peers[i].cidrs6[k].plen, false);
