@@ -2346,9 +2346,13 @@ static i32 cmd_run(Conf *c)
             die("CONFIG_TUN failed\n");
 
         // adapter is DHCP-enabled: arm the driver's built-in DHCP server so
-        // it hands us `local`; a static AddIPAddress is dropped on DHCP renew
+        // it hands us `local`; a static AddIPAddress is dropped on DHCP renew.
+        // Mixed ioctl endianness (tap-windows6 dhcp.c/device.c): addresses
+        // go on the wire raw so they must be network order, but the driver
+        // applies htonl to the lease itself — passing it pre-swapped put a
+        // byte-swapped ~68-year lease on the wire instead of one year
         remote = (local & mask) | (~mask & 0xfffffffe); // last usable, fake gw
-        u32 dm[4] = {htonl(local), htonl(mask), htonl(remote), htonl(31536000)};
+        u32 dm[4] = {htonl(local), htonl(mask), htonl(remote), 31536000};
         if (!tap_ioctl(tap, TAP_IOCTL_CONFIG_DHCP_MASQ, dm, sizeof(dm), 0, 0))
             tlog("DHCP_MASQ failed, adapter may not get an address\n");
 
