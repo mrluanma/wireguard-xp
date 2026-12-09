@@ -781,6 +781,9 @@ struct Tun {
     s8         ifname;            // "Local Area Connection N" (netsh v6)
     b32        v6ready;           // v6 stack up + address assigned
     s8         dns_old = {};      // NameServer before set_dns (absent = delete)
+    s8         dns6_old = {};     // ...same for the Tcpip6 key
+    b32        dns_set = 0;       // set_dns wrote the v4 key
+    b32        dns6_set = 0;      // ...the v6 key
     HANDLE     quit;              // event: set to stop
     HANDLE     roam;              // endpoint moved -> routes need re-check
     u64        tsc_per_ms;        // calibrated rdtsc rate
@@ -1643,50 +1646,99 @@ static s8 uapi_call(Arena *a, s8 name, const char *cmd)
 
 // ---------------------------------------------------------------------------
 
-static void set_dns(s8 guid, s8 dns)
+// stash the key's prior NameServer into *old, then set the new value
+static void set_dns_key(const wchar_t *key, u8 *flat, size n, s8 *old)
 {
-    // HKLM\...\Tcpip\Parameters\Interfaces\{guid} : NameServer = "1.1.1.1,8.8.8.8"
-    s8 cur = dns;
-    u8 flat[128];
-    size n = 0;
-    for (s8 t = csv_next(&cur); t.len && n + t.len + 1 < sizeof(flat); t = csv_next(&cur)) {
-        memcpy(flat + n, t.data, t.len); n += t.len;
-        flat[n++] = ' ';
-    }
-    if (!n) return;
-    flat[--n] = 0;
-    wchar_t key[256];
-    regpath_guid(key,
-        L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
-        guid, L"");
     HKEY k;
     if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, 0, 0, KEY_ALL_ACCESS, 0, &k, 0)) {
-        // stash the prior NameServer so restore_dns can put it back
-        u8 old[256];
-        DWORD olen = sizeof(old), oty = 0;
-        if (!RegQueryValueExA(k, "NameServer", 0, &oty, old, &olen)
+        u8 prev[256];
+        DWORD olen = sizeof(prev), oty = 0;
+        if (!RegQueryValueExA(k, "NameServer", 0, &oty, prev, &olen)
             && oty == REG_SZ && olen > 1)
-            G.dns_old = copy(perm, s8{old, (size)olen - 1});
+            *old = copy(perm, s8{prev, (size)olen - 1});
         RegSetValueExA(k, "NameServer", 0, REG_SZ, flat, (DWORD)n + 1);
         RegCloseKey(k);
     }
 }
 
-// put back whatever NameServer held before set_dns (absent = delete)
-static void restore_dns(s8 guid)
+static void set_dns(s8 guid, s8 dns)
 {
+    // HKLM\...\Tcpip[6]\Parameters\Interfaces\{guid} :
+    // NameServer = space-separated addresses. v4 servers go to the
+    // Tcpip key, v6 servers to Tcpip6 — the v4 key alone never programs
+    // the v6 resolver. Entries are validated: a typoed address used to
+    // land in NameServer verbatim and break resolution opaquely
+    s8 cur = dns;
+    u8 flat4[128], flat6[128];
+    size n4 = 0, n6 = 0;
+    for (s8 t = csv_next(&cur); t.len; t = csv_next(&cur)) {
+        u32 ip, mask;
+        u8 a6[16];
+        b32 v6 = false;
+        for (size k = 0; k < t.len; k++)
+            if (t.data[k] == ':') { v6 = true; break; }
+        b32 ok = v6 ? parse_ipv6(t, a6) >= 0
+                    : (parse_ipv4(t, &ip, &mask) && ip != 0);
+        if (!ok) {
+            tlog("ignoring invalid DNS server: ");
+            tlog(t);
+            tlog("\n");
+            continue;
+        }
+        u8 *flat = v6 ? flat6 : flat4;
+        size *n = v6 ? &n6 : &n4;
+        if (*n + t.len + 1 < 128) {
+            memcpy(flat + *n, t.data, t.len); *n += t.len;
+            flat[(*n)++] = ' ';
+        }
+    }
     wchar_t key[256];
-    regpath_guid(key,
-        L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
-        guid, L"");
+    if (n4) {
+        flat4[--n4] = 0;
+        regpath_guid(key,
+            L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
+            guid, L"");
+        set_dns_key(key, flat4, n4, &G.dns_old);
+        G.dns_set = 1;
+    }
+    if (n6) {
+        flat6[--n6] = 0;
+        regpath_guid(key,
+            L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\",
+            guid, L"");
+        set_dns_key(key, flat6, n6, &G.dns6_old);
+        G.dns6_set = 1;
+    }
+}
+
+// put back whatever one NameServer key held before set_dns
+static void restore_dns_key(const wchar_t *key, s8 old)
+{
     HKEY k;
     if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS, &k)) {
-        if (G.dns_old.len)
-            RegSetValueExA(k, "NameServer", 0, REG_SZ, G.dns_old.data,
-                           (DWORD)G.dns_old.len + 1);
+        if (old.len)
+            RegSetValueExA(k, "NameServer", 0, REG_SZ, old.data,
+                           (DWORD)old.len + 1);
         else
             RegDeleteValueA(k, "NameServer");
         RegCloseKey(k);
+    }
+}
+
+static void restore_dns(s8 guid)
+{
+    wchar_t key[256];
+    if (G.dns_set) {
+        regpath_guid(key,
+            L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\",
+            guid, L"");
+        restore_dns_key(key, G.dns_old);
+    }
+    if (G.dns6_set) {
+        regpath_guid(key,
+            L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\",
+            guid, L"");
+        restore_dns_key(key, G.dns6_old);
     }
 }
 
