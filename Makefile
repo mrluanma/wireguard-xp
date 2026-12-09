@@ -26,14 +26,17 @@ RUST_SRC := $(wildcard wgtun/src/*.rs vendor/sanstun/src/*.rs)
 $(WGTUN_A): $(RUST_SRC) wgtun/Cargo.toml wgtun/Cargo.lock vendor/sanstun/Cargo.toml
 	cd wgtun && $(CARGO) build --target $(TARGET) --release
 
-src/wg.res: src/wg.rc src/wg.ico
+src/wg.res: src/wg.rc src/wg.ico src/wg.manifest
 	$(WINDRES) -I src -O coff -o $@ src/wg.rc
+
+src/wg-gui.res: src/wg-gui.rc src/wg.ico src/wg-gui.manifest
+	$(WINDRES) -I src -O coff -o $@ src/wg-gui.rc
 
 wg.exe: src/wg.cpp src/wgbase.h src/wgtun.h $(WGTUN_A) src/wg.res
 	$(CXX) $(CFLAGS) -o $@ src/wg.cpp $(WGTUN_A) src/wg.res $(LDLIBS) -lsetupapi -lnewdev
 
-wg-gui.exe: src/wg-gui.cpp src/wgbase.h src/wgtun.h src/wg.res
-	$(CXX) $(CFLAGS) -mwindows -o $@ src/wg-gui.cpp src/wg.res $(LDLIBS)
+wg-gui.exe: src/wg-gui.cpp src/wgbase.h src/wgtun.h src/wg-gui.res
+	$(CXX) $(CFLAGS) -mwindows -o $@ src/wg-gui.cpp src/wg-gui.res $(LDLIBS)
 
 WINTUN_VER := 0.14.1
 WINTUN_SHA := 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
@@ -53,7 +56,7 @@ tools/iperf3x.exe: tools/iperf3x.c
 	    -fno-tree-loop-distribute-patterns -o $@ $< -lkernel32 -lws2_32 -lgcc
 
 clean:
-	rm -f wg.exe wg-gui.exe src/wg.res wireguard-xp-setup.exe driver/wintun.dll \
+	rm -f wg.exe wg-gui.exe src/wg.res src/wg-gui.res wireguard-xp-setup.exe driver/wintun.dll \
 	    tools/iperf3x.exe
 	cd wgtun && $(CARGO) clean --target $(TARGET)
 

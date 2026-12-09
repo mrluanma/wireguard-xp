@@ -4,8 +4,11 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <!-- ignored on XP (pre-UAC); required on Vista+ for route and driver ops -->
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <!-- asInvoker: genkey/pubkey/selftest/bench need no privileges, so
+             they shouldn't UAC-prompt or run elevated. Commands that do
+             need admin (run/show/down/downall/install-tap) re-launch
+             themselves with ShellExecuteEx "runas" at runtime -->
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>

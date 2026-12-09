@@ -3143,6 +3143,122 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
     return 0;
 }
 
+// member-of-administrators check that also answers "elevated?" on Vista+:
+// the admin SID is deny-only in a split non-elevated token, so
+// CheckTokenMembership reports non-membership there
+static bool running_as_admin(void)
+{
+    BOOL member = FALSE;
+    HANDLE tok = 0;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    PSID sid = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                     DOMAIN_ALIAS_RID_ADMINS,
+                                     0, 0, 0, 0, 0, 0, &sid)) {
+            CheckTokenMembership(tok, sid, &member);
+            FreeSid(sid);
+        }
+        CloseHandle(tok);
+    }
+    return member != FALSE;
+}
+
+// append one argument to a command line using CommandLineToArgvW quoting
+// rules; returns wide chars written
+static size quote_arg_wide(wchar_t *dst, size cap, const wchar_t *arg, size len)
+{
+    size n = 0;
+    if (n < cap) dst[n++] = L'"';
+    size slashes = 0;
+    for (size i = 0; i < len && n < cap; i++) {
+        wchar_t c = arg[i];
+        if (c == L'\\') { slashes++; continue; }
+        if (c == L'"') {
+            while (slashes-- && n + 1 < cap) { dst[n++] = L'\\'; dst[n++] = L'\\'; }
+            slashes = 0;
+            if (n + 1 < cap) { dst[n++] = L'\\'; dst[n++] = L'"'; }
+            continue;
+        }
+        while (slashes-- && n < cap) dst[n++] = L'\\';
+        slashes = 0;
+        dst[n++] = c;
+    }
+    while (slashes-- && n + 1 < cap) { dst[n++] = L'\\'; dst[n++] = L'\\'; }
+    if (n < cap) dst[n++] = L'"';
+    return n;
+}
+
+// relaunch this exe elevated with the same arguments. The elevated child
+// cannot inherit this console (the consent service spawns it in a new
+// session), so its stdout/stderr go to a temp file named by the extra
+// "--outrelay" argument; this parent waits, echoes the file, and exits
+// with the child's code. Applies to every admin command including run —
+// the foreground wait preserves normal CLI semantics
+static u32 elevate_and_relay(Arena *a, Slice<s8> args)
+{
+    Arena tmp(*a);
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(0, exe, MAX_PATH);
+    wchar_t tdir[MAX_PATH], tfile[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, tdir) ||
+        !GetTempFileNameW(tdir, L"wgx", 0, tfile)) {
+        print(err, "wg: elevation relay: GetTempFileName failed\n");
+        flush(err);
+        return 1;
+    }
+    size cap = 8192, n = 0;
+    wchar_t *params = alloc<wchar_t>(&tmp, cap);
+    for (size i = 1; i < args.len; i++) {
+        wchar_t *wa = towide(&tmp, args[i]);
+        n += quote_arg_wide(params + n, cap - n, wa, (size)lstrlenW(wa));
+        if (n < cap) params[n++] = L' ';
+    }
+    const wchar_t rw[] = L"--outrelay";
+    for (size i = 0; i < 10 && n < cap; i++) params[n++] = rw[i];
+    if (n < cap) params[n++] = L' ';
+    if (n < cap) params[n++] = L'"';
+    for (size i = 0; tfile[i] && n < cap; i++) params[n++] = tfile[i];
+    if (n < cap) params[n++] = L'"';
+    params[n < cap ? n : cap - 1] = 0;
+
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = exe;
+    sei.lpParameters = params;
+    sei.nShow        = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        print(err, "wg: this command needs administrator rights (runas failed, gle=");
+        print(err, (i64)GetLastError());
+        print(err, ")\n");
+        flush(err);
+        DeleteFileW(tfile);
+        return 1;
+    }
+    WaitForSingleObject(sei.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(sei.hProcess, &code);
+    CloseHandle(sei.hProcess);
+
+    HANDLE hf = CreateFileW(tfile, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            0, OPEN_EXISTING, 0, 0);
+    if (hf != INVALID_HANDLE_VALUE) {
+        u8 *chunk = (u8 *)alloc<wchar_t>(&tmp, 2048);
+        DWORD got = 0, put = 0;
+        HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE);
+        while (ReadFile(hf, chunk, 4096, &got, 0) && got)
+            WriteFile(so, chunk, got, &put, 0);
+        CloseHandle(hf);
+    }
+    DeleteFileW(tfile);
+    flush(out);
+    flush(err);
+    return code;
+}
+
 extern "C" void mainCRTStartup(void)
 {
     SetUnhandledExceptionFilter(oncrash);
@@ -3159,16 +3275,35 @@ extern "C" void mainCRTStartup(void)
     }
     Arena a0{(u8 *)mem, 8 << 20};
     perm = &a0;
+
+    Slice<s8> args = getargs(perm);
+    // elevated children launched by elevate_and_relay carry a trailing
+    // "--outrelay <file>": send all console output there so the
+    // non-elevated parent can echo it back to its own console
+    if (args.len >= 3 && args[args.len - 2] == "--outrelay") {
+        wchar_t *rp = towide(perm, args[args.len - 1]);
+        HANDLE hf = CreateFileW(rp, GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, 0);
+        if (hf != INVALID_HANDLE_VALUE) {
+            SetStdHandle(STD_OUTPUT_HANDLE, hf);
+            SetStdHandle(STD_ERROR_HANDLE, hf);
+        }
+        args.len -= 2;
+    }
+
     out  = newbufout(perm, GetStdHandle(STD_OUTPUT_HANDLE));
     err  = newbufout(perm, GetStdHandle(STD_ERROR_HANDLE));
 
-    Slice<s8> args = getargs(perm);
     if (args.len < 2) {
         print(err, "usage: wg genkey|pubkey|selftest|bench|run <conf>|show <name>|down <name>|downall|install-tap <inf> [hwid] [force]\n");
         flush(err);
         ExitProcess(1);
     }
     s8 cmd = args[1];
+    bool admincmd = cmd == "run" || cmd == "show" || cmd == "down" ||
+                    cmd == "downall" || cmd == "install-tap";
+    if (admincmd && !running_as_admin())
+        ExitProcess(elevate_and_relay(perm, args));
     if (cmd == "genkey")        ExitProcess(cmd_genkey());
     else if (cmd == "pubkey")   ExitProcess(cmd_pubkey(perm));
     else if (cmd == "selftest") ExitProcess(cmd_selftest(perm));
