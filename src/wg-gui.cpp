@@ -658,19 +658,46 @@ static DWORD WINAPI op_thread(void *arg)
         print(&b, "\\wg.exe\" run \"");
         print(&b, conf);
         print(&b, "\"");
+        // wg.exe's diagnostics go to its stdout — without redirection a
+        // bad config died silently and the GUI could only say "failed".
+        // Capture them in <name>.log beside the conf and show the log
+        // when the tunnel doesn't come up
+        s8 logpath = concat(&a, confdir, s8{"\\"});
+        logpath = concat(&a, logpath, name);
+        logpath = concat(&a, logpath, s8{".log"});
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), 0, TRUE};
+        HANDLE lf = CreateFileW(towide(&a, logpath), GENERIC_WRITE,
+                                FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, 0);
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
+        if (lf != INVALID_HANDLE_VALUE) {
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdOutput = lf;
+            si.hStdError = lf;
+        }
         PROCESS_INFORMATION pi = {};
-        if (!CreateProcessW(0, towide(&a, s8{b.buf, b.len}), 0, 0, 0,
+        if (!CreateProcessW(0, towide(&a, s8{b.buf, b.len}), 0, 0, lf != INVALID_HANDLE_VALUE,
                             CREATE_NO_WINDOW, 0, 0, &si, &pi)) {
             o->failed = 1;
         } else {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             Sleep(1500);    // let wg.exe create its pipe before rescan
+            if (!tunnel_running(name)) {
+                o->failed = 1;
+                s8 lg = slurp(&a, towide(&a, logpath));
+                if (lg.len) {
+                    // Op.text is shown on failure; trim to the tail so
+                    // the actual error line survives the status pane
+                    if (lg.len > 400) lg = s8{lg.data + lg.len - 400, 400};
+                    o->text = lg;
+                }
+            }
         }
+        if (lf != INVALID_HANDLE_VALUE) CloseHandle(lf);
     } else if (o->op == OP_DOWN) {
         uapi_call(&a, name, "down=1\n\n");
         Sleep(500);         // let the tunnel tear down before rescan
@@ -797,7 +824,8 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                 InterlockedExchange(&status_busy, 0);
                 if (o->text.data) set_status(o->text);
             } else if (o->failed) {
-                set_status(s8{"failed to start wg.exe"});
+                set_status(o->text.data ? o->text
+                         : s8{"failed to start wg.exe"});
             }
             HeapFree(GetProcessHeap(), 0, o);
         }
