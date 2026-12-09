@@ -944,9 +944,13 @@ static u32 inner_len(Peer *p, const u8 *d, u32 n)
     u32 len;
     if (d[0] >> 4 == 4) {
         len = (u32)d[2] << 8 | d[3];
+        u32 ihl = (u32)(d[0] & 15) * 4;
         u32 src;
         memcpy(&src, d + 12, 4);
-        if (len < 20 || peer_for_dst(ntohl(src)) != p) return 0;
+        // validate the declared lengths: the total must cover the header
+        // the packet itself claims — forwarding a contradictory packet
+        // hands the host tcpip stack a parser hazard
+        if (ihl < 20 || len < ihl || peer_for_dst(ntohl(src)) != p) return 0;
     } else if (d[0] >> 4 == 6 && n >= 40) {
         len = 40 + ((u32)d[4] << 8 | d[5]);
         if (peer_for_dst6(d + 8) != p) return 0;
