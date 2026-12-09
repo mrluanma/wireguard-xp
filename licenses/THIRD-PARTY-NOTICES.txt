@@ -1,0 +1,46 @@
+THIRD-PARTY NOTICES AND INFORMATION
+===================================
+
+wireguard-xp itself is released into the public domain under the
+Unlicense (see UNLICENSE). It incorporates or distributes material
+from the following third parties, whose licenses are reproduced in
+this directory as referenced.
+
+
+1. sanstun (linked into wg.exe)
+   https://github.com/staaldraad/sanstun (vendored in vendor/sanstun)
+   Copyright the sanstun authors.
+   Licensed under the Apache License, Version 2.0 — see
+   LICENSE-Apache-2.0.txt.
+
+   Portions of sanstun contain derivative work from Cloudflare's
+   boringtun (https://github.com/cloudflare/boringtun),
+   Copyright (c) 2019 Cloudflare, Inc., licensed under the BSD
+   3-Clause license — see LICENSE-boringtun.txt.
+
+   The Rust crate dependency closure of sanstun is licensed under
+   MIT/Apache-2.0/BSD-style licenses; the Apache License, Version 2.0
+   (LICENSE-Apache-2.0.txt) applies to the Apache-licensed portions.
+
+
+2. wintun (wintun.dll, distributed on Windows Vista and later)
+   https://www.wintun.net/
+   Copyright WireGuard LLC.
+   The prebuilt wintun.dll binary is licensed, not sold, under the
+   Wintun Prebuilt Binaries License — see LICENSE-wintun.txt. It is
+   distributed alongside this software, which uses it only via the
+   Permitted API (wintun.h), as that license requires.
+
+
+3. TAP-Windows (driver/tap0901.sys, driver/oem5.inf, Windows XP/2003)
+   From OpenVPN Technologies, Inc.'s tap-windows6 project —
+   https://github.com/OpenVPN/tap-windows6
+   Copyright (C) 2002-2010 OpenVPN Technologies, Inc.
+   Licensed under the GNU General Public License version 2 — see
+   LICENSE-GPL-2.0.txt.
+
+   The tap0901.sys binary distributed here is the unmodified upstream
+   driver. Its complete corresponding source code is publicly
+   available in the upstream repository at
+   https://github.com/OpenVPN/tap-windows6 — see the driver version
+   noted in driver/oem5.inf.

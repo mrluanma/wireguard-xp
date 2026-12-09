@@ -48,6 +48,14 @@ Section "Install"
     File "wg.exe"
     File "wg-gui.exe"
     File "UNLICENSE"
+    ; license texts/notices for every third-party component shipped below
+    SetOutPath "$INSTDIR\licenses"
+    File "licenses\THIRD-PARTY-NOTICES.txt"
+    File "licenses\LICENSE-Apache-2.0.txt"
+    File "licenses\LICENSE-boringtun.txt"
+    File "licenses\LICENSE-wintun.txt"
+    File "licenses\LICENSE-GPL-2.0.txt"
+    SetOutPath "$INSTDIR"
     ; Vista+ uses wintun; XP keeps the bundled TAP driver
     ${If} ${AtLeastWinVista}
         File "driver\wintun.dll"
@@ -128,6 +136,7 @@ Section "Uninstall"
     Delete "$INSTDIR\UNLICENSE"
     Delete "$INSTDIR\uninstall.exe"
     Delete "$INSTDIR\wintun.dll"
+    RMDir /r "$INSTDIR\licenses"
     RMDir /r "$INSTDIR\driver"
     ; non-recursive: only succeeds when nothing (e.g. a kept conf\) remains
     RMDir "$INSTDIR"
