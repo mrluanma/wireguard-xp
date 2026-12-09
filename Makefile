@@ -17,7 +17,13 @@ LDLIBS  := -lgcc -lkernel32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -liphlpapi -lsh
 
 all: wg.exe wg-gui.exe
 
-$(WGTUN_A): wgtun/src/lib.rs wgtun/Cargo.toml
+# every rust input must be listed: make never invokes cargo when the
+# archive looks up to date, so an untracked edit to vendored sanstun or
+# the lockfile would silently ship stale crypto. crates.io deps are
+# immutable per version, so Cargo.toml + Cargo.lock cover them.
+RUST_SRC := $(wildcard wgtun/src/*.rs vendor/sanstun/src/*.rs)
+
+$(WGTUN_A): $(RUST_SRC) wgtun/Cargo.toml wgtun/Cargo.lock vendor/sanstun/Cargo.toml
 	cd wgtun && $(CARGO) build --target $(TARGET) --release
 
 src/wg.res: src/wg.rc src/wg.ico
