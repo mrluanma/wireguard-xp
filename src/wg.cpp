@@ -1260,8 +1260,11 @@ static DWORD WINAPI udp_loop(void *arg)
                 WgtOut o = {};
                 i32 ac = wgt_accept(G.iface, (u32)p->tid, r.token, now, &o);
                 if (!ac) {
-                    // endpoint may now be trusted to have moved here
-                    if (!ep_same(&p->ep, &from)) {
+                    // endpoint may now be trusted to have moved here — but
+                    // only on peer-authenticating messages: cookie replies
+                    // (kind 3) are a DoS mitigation, not identity proof, and
+                    // must not move the endpoint
+                    if (r.kind != 3 && !ep_same(&p->ep, &from)) {
                         p->ep = from;
                         p->ep_set = true;
                         SetEvent(G.roam);
