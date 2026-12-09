@@ -812,6 +812,7 @@ struct Tun {
 
 static Tun G;
 
+static CRITICAL_SECTION outlock;
 static void tlog(s8 msg);
 
 static void tlog_err(const char *what, DWORD gle)
@@ -836,9 +837,15 @@ static void tlog(s8 msg)
     G.log_head = (G.log_head + 1) % countof(G.log);
     if (G.log_len < countof(G.log)) G.log_len++;
     LeaveCriticalSection(&G.lock);
+    // serialize the write itself: concurrent threads otherwise interleave
+    // into the shared bufout — not just line-mixing but overlapping
+    // memcpy into one buffer with corrupted len. Never nested the other
+    // way round, so G.lock -> outlock is a consistent order
+    EnterCriticalSection(&outlock);
     print(out, msg);
     print(out, "\n");
     flush(out);
+    LeaveCriticalSection(&outlock);
 }
 
 static Peer *peer_by_pub(const u8 *pub)
@@ -2325,6 +2332,7 @@ static i32 cmd_run(Conf *c)
     InitializeCriticalSection(&G.lock);
     InitializeCriticalSection(&uqlock);
     InitializeCriticalSection(&tqlock);
+    InitializeCriticalSection(&outlock);
     G.quit = CreateEventW(0, TRUE, FALSE, 0);
     G.roam = CreateEventW(0, FALSE, FALSE, 0);
     G.conf = c;
