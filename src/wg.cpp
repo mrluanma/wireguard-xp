@@ -326,7 +326,13 @@ static Conf *parse_conf(Arena *a, s8 path)
                     die("bad ListenPort\n");
                 c->listen = (u32)v;
             } else if (key == "MTU") {
-                i64 v; if (parse_int(val, &v) && v >= 68 && v <= 9000)
+                // cap at what the datapath can actually carry: encrypted
+                // datagrams ride in 1600-byte uq slots, and the 16-byte
+                // transport header + 16-byte tag + zero-padding to a
+                // multiple of 16 leaves exactly 1568 for the inner packet.
+                // A larger accepted MTU silently dropped every oversize
+                // frame (jumbo or otherwise)
+                i64 v; if (parse_int(val, &v) && v >= 68 && v <= 1568)
                     c->mtu = (u32)v;
                 else die("bad MTU\n");
             } else if (key == "DNS") {
