@@ -112,5 +112,23 @@ Section "Uninstall"
         ExecWait 'netsh firewall delete allowedprogram "$INSTDIR\wg.exe"'
     ${EndIf}
     ; the TAP adapter is left installed; remove it from Device Manager if unwanted
-    RMDir /r "$INSTDIR"
+    ; conf\ holds private keys: never delete it silently — ask first,
+    ; defaulting to keep
+    ${If} ${FileExists} "$INSTDIR\conf\*.conf"
+        MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION \
+            "Delete the saved tunnel configurations and private keys in $INSTDIR\conf?$\r$\n$\r$\nChoose No to keep them." \
+            IDYES un_delconf
+        Goto un_keepconf
+        un_delconf:
+        RMDir /r "$INSTDIR\conf"
+        un_keepconf:
+    ${EndIf}
+    Delete "$INSTDIR\wg.exe"
+    Delete "$INSTDIR\wg-gui.exe"
+    Delete "$INSTDIR\UNLICENSE"
+    Delete "$INSTDIR\uninstall.exe"
+    Delete "$INSTDIR\wintun.dll"
+    RMDir /r "$INSTDIR\driver"
+    ; non-recursive: only succeeds when nothing (e.g. a kept conf\) remains
+    RMDir "$INSTDIR"
 SectionEnd

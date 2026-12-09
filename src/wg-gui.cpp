@@ -1,9 +1,10 @@
 /* wg-gui — simple WireGuard tunnel manager for Windows XP
- * Lists *.conf files next to the exe, activates/deactivates them via
+ * Lists *.conf files in the ACLed conf\ subdirectory, activates/deactivates them via
  * wg.exe, and shows tunnel status through the named-pipe UAPI.
  * Freestanding: no CRT (-nostdlib), entry WinMainCRTStartup.
  */
 #include "wgbase.h"
+#include <sddl.h>
 
 #define ID_LIST    100
 #define ID_STATUS  101
@@ -21,7 +22,8 @@
 
 static Arena  *perm, *scratch;
 static HWND    listw, statusw, mainw;
-static s8      confdir;              // directory holding the exe / conf files
+static s8      exedir;               // directory holding the exes
+static s8      confdir;              // exedir\conf — ACLed, holds the conf files
 static s8      ed_text;              // pending editor text (consumed on WM_CREATE)
 
 // --- pipe UAPI (same protocol as wg.exe) ------------------------------------
@@ -382,7 +384,7 @@ static LRESULT CALLBACK edproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         u8 *save = scratch->beg;
         switch (LOWORD(wp)) {
         case ID_EDGEN: {
-            s8 cmd = concat(scratch, s8{"\""}, confdir);
+            s8 cmd = concat(scratch, s8{"\""}, exedir);
             cmd = concat(scratch, cmd, s8{"\\wg.exe\" genkey"});
             s8 key = trim(run_capture(scratch, towide(scratch, cmd)));
             if (key.len) ed_set(edf[0], key);
@@ -533,7 +535,7 @@ static void new_conf(void)
     }
     name = copy(scratch, name);
 
-    s8 cmd = concat(scratch, s8{"\""}, confdir);
+    s8 cmd = concat(scratch, s8{"\""}, exedir);
     cmd = concat(scratch, cmd, s8{"\\wg.exe\" genkey"});
     s8 key = trim(run_capture(scratch, towide(scratch, cmd)));
 
@@ -652,7 +654,7 @@ static DWORD WINAPI op_thread(void *arg)
         conf = concat(&a, conf, s8{".conf"});
         bufout b = {alloc<u8>(&a, 1 << 12), 0, 1 << 12, 0};
         print(&b, "\"");
-        print(&b, confdir);
+        print(&b, exedir);
         print(&b, "\\wg.exe\" run \"");
         print(&b, conf);
         print(&b, "\"");
@@ -819,13 +821,47 @@ extern "C" void WinMainCRTStartup(void)
     Arena s0{(u8 *)smem, 4 << 20};
     scratch = &s0;
 
-    // confdir = directory containing this exe
+    // exedir = directory containing this exe
     wchar_t mod[MAX_PATH];
     i32 ml = GetModuleFileNameW(0, mod, MAX_PATH);
     i32 last = 0;
     for (i32 i = 0; i < ml; i++)
         if (mod[i] == L'\\' || mod[i] == L'/') last = i;
-    confdir = fromwide(perm, mod, (size)last);
+    exedir = fromwide(perm, mod, (size)last);
+
+    // confs hold private keys: keep them in a conf\ subdirectory created
+    // with a DACL restricted to SYSTEM + Administrators — the Program
+    // Files default ACL would let any local user read the keys. (No-op
+    // on FAT32/XP, where the GUI runs as admin anyway.) An existing
+    // directory keeps whatever ACL it already has.
+    confdir = concat(perm, exedir, s8{"\\conf"});
+    {
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), 0, FALSE};
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1,
+            &sa.lpSecurityDescriptor, 0);
+        CreateDirectoryW(towide(scratch, confdir), &sa);
+        if (sa.lpSecurityDescriptor) LocalFree(sa.lpSecurityDescriptor);
+    }
+    // migrate confs older versions saved next to the exe
+    {
+        s8 pat = concat(scratch, exedir, s8{"\\*.conf"});
+        WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileW(towide(scratch, pat), &fd);
+        if (fh != INVALID_HANDLE_VALUE) {
+            do {
+                s8 fn = fromwide(scratch, fd.cFileName,
+                                 (size)lstrlenW(fd.cFileName));
+                s8 src = concat(scratch, exedir, s8{"\\"});
+                src = concat(scratch, src, fn);
+                s8 dst = concat(scratch, confdir, s8{"\\"});
+                dst = concat(scratch, dst, fn);
+                // no REPLACE_EXISTING: never clobber a conf already moved
+                MoveFileW(towide(scratch, src), towide(scratch, dst));
+            } while (FindNextFileW(fh, &fd));
+            FindClose(fh);
+        }
+    }
 
     WNDCLASSW wc = {};
     wc.lpfnWndProc = wndproc;
