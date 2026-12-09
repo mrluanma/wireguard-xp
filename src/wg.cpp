@@ -3182,25 +3182,25 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
     return 0;
 }
 
-// member-of-administrators check that also answers "elevated?" on Vista+:
-// the admin SID is deny-only in a split non-elevated token, so
-// CheckTokenMembership reports non-membership there
+extern "C" BOOL WINAPI IsUserAnAdmin(void);   // shell32; mingw hides it
+
+// elevation check: TokenElevation answers directly on Vista+ (a
+// non-elevated split token reports zero); XP has no split tokens and
+// doesn't know the class, so fall back to IsUserAnAdmin there. (The
+// obvious CheckTokenMembership alternative is a trap on XP: it demands
+// an impersonation token and fails against the primary one, which
+// misreads every admin as non-elevated.)
 static bool running_as_admin(void)
 {
-    BOOL member = FALSE;
     HANDLE tok = 0;
-    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
-    PSID sid = 0;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-        if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
-                                     DOMAIN_ALIAS_RID_ADMINS,
-                                     0, 0, 0, 0, 0, 0, &sid)) {
-            CheckTokenMembership(tok, sid, &member);
-            FreeSid(sid);
-        }
-        CloseHandle(tok);
-    }
-    return member != FALSE;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+        return false;
+    DWORD elevated = 0, got = 0;
+    BOOL ok = GetTokenInformation(tok, (TOKEN_INFORMATION_CLASS)20 /*TokenElevation*/,
+                                  &elevated, sizeof(elevated), &got);
+    CloseHandle(tok);
+    if (ok) return elevated != 0;
+    return IsUserAnAdmin() != FALSE;
 }
 
 // append one argument to a command line using CommandLineToArgvW quoting
