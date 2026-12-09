@@ -2385,17 +2385,32 @@ static i32 cmd_run(Conf *c)
             ep_set_port(&p->ep, htons((u16)pv));
         }
     }
-    // AF_INET6 transport when any peer resolved to a v6 endpoint; the v6
-    // stack may still be installing on XP, so retry past the netsh call
+    // AF_INET6 transport: required by v6 endpoints, but also wanted
+    // whenever we listen — endpointless roaming peers can otherwise never
+    // reach us over IPv6 even though ListenPort is set. The v6 stack may
+    // still be installing on XP, so retry past the netsh call; a missing
+    // stack is fatal only when a configured v6 endpoint demands it
+    b32 must6 = 0, want6 = c->listen != 0;
+    for (i32 i = 0; i < G.npeers; i++)
+        if (G.peers[i].ep.ss_family == AF_INET6) { want6 = 1; must6 = 1; }
     G.udp6 = INVALID_SOCKET;
-    for (i32 i = 0; i < G.npeers; i++) {
-        if (G.peers[i].ep.ss_family != AF_INET6) continue;
+    if (want6) {
         for (i32 k = 0; k < 4 && G.udp6 == INVALID_SOCKET; k++) {
             G.udp6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-            if (G.udp6 == INVALID_SOCKET) { netsh6("install"); Sleep(500); }
+            // netsh install is a persistent system-wide change: force it
+            // only when a configured v6 endpoint demands the stack, not
+            // merely because ListenPort is set
+            if (G.udp6 == INVALID_SOCKET && must6) {
+                netsh6("install");
+                Sleep(500);
+            }
         }
-        if (G.udp6 == INVALID_SOCKET)
-            die("IPv6 endpoint but no IPv6 stack\n");
+        if (G.udp6 == INVALID_SOCKET) {
+            if (must6) die("IPv6 endpoint but no IPv6 stack\n");
+            tlog("no IPv6 stack, listening on IPv4 only\n");
+        }
+    }
+    if (G.udp6 != INVALID_SOCKET) {
         DWORD b = FALSE, ret = 0;
         WSAIoctl(G.udp6, SIO_UDP_CONNRESET, &b, sizeof(b), 0, 0, &ret, 0, 0);
         i32 sbuf = 4 << 20;
@@ -2406,7 +2421,6 @@ static i32 cmd_run(Conf *c)
         b6.sin6_port = htons((u16)c->listen);
         if (bind(G.udp6, (sockaddr *)&b6, sizeof(b6)))
             die("UDPv6 bind failed\n");
-        break;
     }
 
     for (i32 i = 0; i < G.npeers; i++) {
