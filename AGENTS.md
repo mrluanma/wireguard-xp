@@ -44,14 +44,21 @@ install-tap|bench`.
   `ssh xp 'cmd /c start "" /min C:\WINDOWS\system32\cmd.exe /c "C:\wgxp\wg.exe run C:\wgxp\test.conf > C:\wgxp\run.log 2>&1"'`
   (a plain `ssh xp 'wg run &'` is killed when the session ends).
 - `wg selftest` on XP = full in-process handshake+packet through the FFI.
-- End-to-end vs Alpine (`ssh alpine`, real kernel wg on `wg0` 192.168.64.7:51820):
+- End-to-end vs Alpine (`ssh alpine`, real kernel wg on `wg0` port 51820):
   tunnel IPs 10.77.0.1 (alpine) <-> 10.77.0.2 (XP tap). `ping` on XP is the
   stock one: `ping -n 3 -w 3000 10.77.0.1` (`-c`/`-W` don't exist).
+  **Alpine's LAN IP is DHCP-assigned and changes** (seen .7 and .10) —
+  check `ssh alpine 'ip -4 addr show eth0'` and fix the conf Endpoint
+  instead of trusting notes here. If XP can't even ARP-resolve it
+  (`arp -a` shows `00-00-00-00-00-00 invalid`), that's the wrong-IP
+  symptom, not a wg bug.
 - Throughput: `tools/iperf3x.exe` (built by `make`, minimal iperf3 client)
   vs stock `iperf3 -s -D` on alpine —
   `ssh xp 'C:/wgxp/iperf3x.exe 10.77.0.1 -t 8'` for upload, append `-R`
   for download. Ballpark on the UTM VMs: ~21 Mbit/s up, ~32 down
-  (XP's CPU/NIC ceiling, not MTU).
+  (XP's CPU/NIC ceiling, not MTU). iperf3x prints a spurious "access
+  denied" against iperf 3.16+ after the test — the server-side log
+  shows the real, completed numbers.
 - GUI driving: `ssh xp 'C:/w64devkit/bin/winctl.exe shot "WireGuard"'`;
   `winctl cmd "WireGuard" <id>` posts WM_COMMAND (102=Activate, 103=Deactivate,
   104=Refresh). `winctl click`/`key` do NOT reach child controls (listbox).
