@@ -116,9 +116,15 @@
    HKR, Ndi\params\MAC,                  ParamDesc, 0, "MAC Address"
    HKR, Ndi\params\MAC,                  Type,      0, "edit"
    HKR, Ndi\params\MAC,                  Optional,  0, "1"
+   ; default "0" = Not Allowed: the TAP device carries plaintext tunnel
+   ; traffic, and Optional=0 writes this value to every adapter key —
+   ; the upstream default "1" lets any local user open the device, read
+   ; plaintext, and inject packets. wg.exe always runs elevated, so
+   ; nothing needs non-admin access; an admin can still flip the
+   ; property deliberately in the adapter's advanced settings
    HKR, Ndi\params\AllowNonAdmin,        ParamDesc, 0, "Non-Admin Access"
    HKR, Ndi\params\AllowNonAdmin,        Type,      0, "enum"
-   HKR, Ndi\params\AllowNonAdmin,        Default,   0, "1"
+   HKR, Ndi\params\AllowNonAdmin,        Default,   0, "0"
    HKR, Ndi\params\AllowNonAdmin,        Optional,  0, "0"
    HKR, Ndi\params\AllowNonAdmin\enum,   "0",       0, "Not Allowed"
    HKR, Ndi\params\AllowNonAdmin\enum,   "1",       0, "Allowed"
