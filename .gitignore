@@ -4,3 +4,4 @@ src/wg.res
 driver/wintun.dll
 wintun-*.zip
 wintun-*/
+src/wg-gui.res
