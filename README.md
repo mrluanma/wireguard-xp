@@ -37,9 +37,12 @@ On XP it also installs the TAP adapter; on Vista+ it drops
 
 ## Usage
 
-Drop `*.conf` files next to `wg-gui.exe` (standard `wg`-format
-`[Interface]`/`[Peer]` files; CRLF, LF and UTF-8 BOM are all accepted),
-then pick a tunnel and press **Activate**. **New** creates a config
+Drop `*.conf` files in the `conf` subdirectory next to `wg-gui.exe`
+(created on first run with an ACL restricted to administrators, since
+the files hold private keys; configs saved next to the exe by older
+versions are migrated automatically). Files use the standard
+`wg`-format `[Interface]`/`[Peer]` sections; CRLF, LF and UTF-8 BOM are
+all accepted. Then pick a tunnel and press **Activate**. **New** creates a config
 skeleton with a fresh keypair, **Edit** opens the selected config in a
 structured editor, and double-clicking a conf opens it in Notepad —
 Unix line endings are converted for you.
@@ -56,8 +59,19 @@ wg install-tap <inf> [hwid]     install the TAP adapter
 wg selftest | wg bench          in-process crypto/datapath checks
 ```
 
-Each running tunnel listens on `\\.\pipe\wgxp-<name>` and answers the
-same `get=1`/`set=1` UAPI protocol as `wg-quick`/`wg` elsewhere.
+Each running tunnel listens on `\\.\pipe\wgxp-<name>` (ACLed to
+SYSTEM + Administrators) and answers a wg-style UAPI subset:
+`get=1` dumps state, `down=1` stops the tunnel, `log=1` dumps the
+in-memory log ring. There is no `set=1` — tunnels are configured only
+from their conf file.
+
+The conf parser accepts a wg-quick subset: `PrivateKey`, `Address`,
+`ListenPort`, `MTU` (capped at 1568, the largest inner packet the
+datapath carries), `DNS`, `Adapter` in `[Interface]`; `PublicKey`,
+`PresharedKey`, `Endpoint`, `AllowedIPs`, `PersistentKeepalive` in
+`[Peer]`. Unknown wg-quick keys (`Table`, `PreUp`/`PostUp`,
+`SaveConfig`, `FwMark`, ...) are ignored, so a config relying on them
+behaves differently from stock wg-quick.
 
 ## IPv6
 
@@ -132,7 +146,9 @@ make wireguard-xp-setup.exe          # NSIS installer
 
 ## License
 
-[UNLICENSE](UNLICENSE) — public domain.
+[UNLICENSE](UNLICENSE) — public domain. Third-party components carry
+their own licenses; see `licenses/THIRD-PARTY-NOTICES.txt` (also
+installed alongside the binaries).
 
 ---
 
