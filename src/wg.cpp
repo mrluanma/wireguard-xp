@@ -3126,8 +3126,18 @@ static i32 cmd_install_tap(Arena *a, s8 inf_path, s8 hwid, bool force)
 extern "C" void mainCRTStartup(void)
 {
     SetUnhandledExceptionFilter(oncrash);
-    void *mem = VirtualAlloc(0, 64 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    Arena a0{(u8 *)mem, 64 << 20};
+    // 8 MiB covers the config, peers, and pipe dumps many times over —
+    // the big rings are statics, not arena. 64 MiB committed per
+    // invocation was absurd on XP-era memory sizes, and every CLI
+    // command (even genkey) paid it. MEM_COMMIT: failure check matters.
+    void *mem = VirtualAlloc(0, 8 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) {
+        const char m[] = "out of memory\n";
+        DWORD w;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), m, sizeof(m) - 1, &w, 0);
+        ExitProcess(1);
+    }
+    Arena a0{(u8 *)mem, 8 << 20};
     perm = &a0;
     out  = newbufout(perm, GetStdHandle(STD_OUTPUT_HANDLE));
     err  = newbufout(perm, GetStdHandle(STD_ERROR_HANDLE));

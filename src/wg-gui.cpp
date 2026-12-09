@@ -842,11 +842,15 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 extern "C" void WinMainCRTStartup(void)
 {
-    void *mem = VirtualAlloc(0, 16 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    Arena a0{(u8 *)mem, 16 << 20};
+    // sized far past actual use (configs, labels, status text) — the
+    // editor's text lives on the heap and op threads have own arenas.
+    // MEM_COMMIT can fail on starved XP machines; don't run on a null arena
+    void *mem = VirtualAlloc(0, 4 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void *smem = VirtualAlloc(0, 2 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem || !smem) ExitProcess(1);
+    Arena a0{(u8 *)mem, 4 << 20};
     perm = &a0;
-    void *smem = VirtualAlloc(0, 4 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    Arena s0{(u8 *)smem, 4 << 20};
+    Arena s0{(u8 *)smem, 2 << 20};
     scratch = &s0;
 
     // exedir = directory containing this exe
