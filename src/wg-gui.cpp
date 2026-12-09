@@ -59,15 +59,18 @@ static s8 uapi_call(Arena *a, s8 name, const char *cmd)
     WriteFile(h, cmd, (DWORD)strlen(cmd), &w, 0);
     u8  *rbuf = alloc<u8>(a, 1 << 16);
     DWORD got = 0;
-    // bounded reply wait: a wedged tunnel must not hang the GUI thread
-    for (i32 i = 0; i < 200; i++) {
+    // bounded reply wait: a wedged tunnel must not hang the GUI thread.
+    // the reply can span several pipe messages — the server flushes its
+    // buffer as it fills — so keep reading messages until the server
+    // disconnects (PeekNamedPipe fails) instead of stopping at the first
+    for (i32 i = 0; i < 200;) {
         DWORD avail = 0;
         if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) break;
-        if (avail) {
-            ReadFile(h, rbuf, 1 << 16, &got, 0);
-            break;
-        }
-        Sleep(50);
+        if (!avail) { Sleep(50); i++; continue; }
+        if (got >= 1 << 16) break;
+        DWORD rd = 0;
+        if (!ReadFile(h, rbuf + got, (1 << 16) - got, &rd, 0) || !rd) break;
+        got += rd;
     }
     CloseHandle(h);
     return s8{rbuf, (size)got};
@@ -585,10 +588,14 @@ static s8 status_text(Arena *a, s8 name)
         size j = 0;
         while (j < cur.len && cur.data[j] != '\n') j++;
         s8 line = {cur.data, j};
-        cur = s8{cur.data + j + 1, cur.len - j - 1};
+        // j == cur.len on a newline-less tail (truncated reply): the
+        // naive len-j-1 would wrap size negative -> huge OOB scan
+        cur = s8{cur.data + j, cur.len - j};
+        if (cur.len) { cur.data++; cur.len--; }   // and the '\n'
         if (!line.len || line == "errno=0") continue;
         size eq = 0;
         while (eq < line.len && line.data[eq] != '=') eq++;
+        if (eq >= line.len) continue;   // truncated/malformed: no '='
         s8 key = {line.data, eq};
         s8 val = {line.data + eq + 1, line.len - eq - 1};
         if (key == "private_key") continue;
