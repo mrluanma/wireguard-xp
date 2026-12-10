@@ -2736,8 +2736,14 @@ static i32 cmd_run(Conf *c)
                             if (G.peers[i].cidr6_own & (1 << (k * 2 + j)))
                                 wt.delete_fwd2(rows[j]);
                     } else {
-                        v6_route(G.ifname, c->peers[i].cidrs6[k].net,
-                                 c->peers[i].cidrs6[k].plen, false);
+                        // skip the netsh spawns when neither half was
+                        // ever installed — delete is idempotent but
+                        // still two process launches per half
+                        i32 nh = c->peers[i].cidrs6[k].plen == 128 ? 1 : 2;
+                        u16 want = (u16)(((1 << nh) - 1) << (k * 2));
+                        if (G.peers[i].cidr6_own & want)
+                            v6_route(G.ifname, c->peers[i].cidrs6[k].net,
+                                     c->peers[i].cidrs6[k].plen, false);
                     }
                 }
             }
