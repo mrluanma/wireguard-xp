@@ -2018,7 +2018,7 @@ static i32 v6_route(s8 name, const u8 *net, u8 plen, b32 add)
         }
         v6_route_cmd(cmd, add ? "add route " : "delete route ", m, p, name);
         i32 r = netsh6(cmd);
-        if (r) rc = r;   // a failed first half must not be masked by the second
+        if (r && !rc) rc = r;   // a failed first half must not be masked
     }
     return rc;
 }
