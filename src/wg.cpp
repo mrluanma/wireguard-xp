@@ -812,7 +812,7 @@ struct Peer : PeerCfg {
     b32           esc6_ours = 0;  // we added it (vs pre-existing)
     u8            esc6_addr[16];  // ...for this endpoint
     u16           cidr_own = 0;   // bit k*2+j: we created row j of cidrs[k]
-    u16           cidr6_own = 0;  // ...same for cidrs6 (wintun rows only)
+    u16           cidr6_own = 0;  // ...same for cidrs6 (both halves' rows)
 };
 
 struct Tun {
@@ -2365,12 +2365,20 @@ static DWORD WINAPI route_thread(void *)
                             }
                         }
                     } else {
-                        i32 rc = v6_route(G.ifname, p->cidrs6[k].net,
-                                          p->cidrs6[k].plen, true);
-                        if (rc) {
-                            allok = 0;
-                            if (!tries)
-                                tlog_err("cidr6 route failed", (DWORD)rc);
+                        // each half is a netsh delete+add — two process
+                        // launches, so only retry halves not yet installed
+                        i32 nh = p->cidrs6[k].plen == 128 ? 1 : 2;
+                        u16 want = (u16)(((1 << nh) - 1) << (k * 2));
+                        if ((p->cidr6_own & want) != want) {
+                            i32 rc = v6_route(G.ifname, p->cidrs6[k].net,
+                                              p->cidrs6[k].plen, true);
+                            if (!rc) p->cidr6_own |= want;
+                            else {
+                                allok = 0;
+                                if (!tries)
+                                    tlog_err("cidr6 route failed",
+                                             (DWORD)rc);
+                            }
                         }
                     }
                 }
