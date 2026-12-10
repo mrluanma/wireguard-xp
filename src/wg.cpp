@@ -2189,12 +2189,13 @@ static void escape6_row(u8 *r, const u8 *addr, u32 ifidx, const u8 *gw)
 static DWORD WINAPI route_thread(void *)
 {
     i32 allok = 0;
+    b32 settled = 0;
     for (i32 tries = 0;; tries++) {
         // roam sets G.roam for an immediate pass; otherwise poll —
         // faster while still converging, slower once settled
         HANDLE ws[2] = {G.quit, G.roam};
         DWORD w = WaitForMultipleObjects(2, ws, FALSE,
-                                         tries < 240 ? 250 : 2000);
+                                         settled ? 2000 : 250);
         if (w == WAIT_OBJECT_0) return 0;
         // retry inside the loop: the default route may land with DHCP
         // after we start (both calls early-out once their gateway is
@@ -2394,6 +2395,7 @@ static DWORD WINAPI route_thread(void *)
                 }
             }
         }
+        settled = allok;
         if (allok) continue;
         if (tries == 240) tlog("route add timed out\n");
     }
