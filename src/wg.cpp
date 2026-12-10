@@ -2369,14 +2369,21 @@ static DWORD WINAPI route_thread(void *)
                         }
                     } else {
                         // each half is a netsh delete+add — two process
-                        // launches, so only retry halves not yet installed
+                        // launches, so only retry halves not yet installed.
+                        // XP has no v6 route query API: re-issuing them is
+                        // the only probe, so re-verify installed halves
+                        // every 240th pass (~8min settled) — an externally
+                        // flushed route would otherwise never come back
                         i32 nh = p->cidrs6[k].plen == 128 ? 1 : 2;
                         u16 want = (u16)(((1 << nh) - 1) << (k * 2));
-                        if ((p->cidr6_own & want) != want) {
+                        if ((p->cidr6_own & want) != want || !(tries % 240)) {
                             i32 rc = v6_route(G.ifname, p->cidrs6[k].net,
                                               p->cidrs6[k].plen, true);
                             if (!rc) p->cidr6_own |= want;
                             else {
+                                // a failed probe clears the bits so the
+                                // next pass fast-retries the missing half
+                                p->cidr6_own &= (u16)~want;
                                 allok = 0;
                                 if (!tries)
                                     tlog_err("cidr6 route failed",
