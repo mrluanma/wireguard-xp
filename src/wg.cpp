@@ -2224,9 +2224,12 @@ static DWORD WINAPI route_thread(void *)
                 LeaveCriticalSection(&G.lock);
                 // the add itself is the probe: XP ships v6 uninstalled, so
                 // a failure triggers `install` (no-op when present) and the
-                // retry loop converges once the stack binds to the adapter
-                i32 rc = G.ifname.len
-                       ? set_v6_addr(G.ifname, G.conf->ip6, true) : -1;
+                // retry loop converges once the stack binds to the adapter.
+                // It spawns netsh, so a persistently-failing add must not
+                // run every pass — throttle it like the install below
+                i32 rc = -1;
+                if (G.ifname.len && !(tries % (tries < 240 ? 10 : 40)))
+                    rc = set_v6_addr(G.ifname, G.conf->ip6, true);
                 if (!rc) {
                     G.v6ready = true;
                 } else {
